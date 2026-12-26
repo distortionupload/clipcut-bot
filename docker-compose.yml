@@ -1,0 +1,33 @@
+services:
+  clipcut:
+    build: .
+    container_name: clipcut
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TG_API_SERVER: http://tg-bot-api:8081
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: 8090
+      WORK_DIR: /data/work
+      SHARE_DIR: /data/share
+    ports:
+      - "127.0.0.1:8090:8090"  # Mini App: снаружи — только через HTTPS-прокси
+    volumes:
+      - work:/data/work
+      - share:/data/share
+    depends_on: [tg-bot-api]
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+  tg-bot-api:  # локальный Telegram Bot API: файлы до 2000 МБ вместо 50
+    image: aiogram/telegram-bot-api:latest
+    container_name: tg-bot-api
+    restart: unless-stopped
+    env_file: tg-bot-api.env
+    environment:
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - tg-bot-api-data:/var/lib/telegram-bot-api
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "2"}}
+volumes:
+  work:
+  share:
+  tg-bot-api-data:

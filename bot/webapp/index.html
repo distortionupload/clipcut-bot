@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20100%20100%27%3E%3Crect%20width%3D%27100%27%20height%3D%27100%27%20rx%3D%2722%27%20fill%3D%27%237c4dff%27/%3E%3Ctext%20x%3D%2750%27%20y%3D%2768%27%20font-size%3D%2758%27%20text-anchor%3D%27middle%27%3E%E2%9C%82%EF%B8%8F%3C/text%3E%3C/svg%3E">
+<title>Video Cut</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #fff);
+    --bg2: var(--tg-theme-secondary-bg-color, #f2f2f7);
+    --text: var(--tg-theme-text-color, #111);
+    --hint: var(--tg-theme-hint-color, #8e8e93);
+    --link: var(--tg-theme-link-color, #2481cc);
+    --btn: var(--tg-theme-button-color, #2481cc);
+    --btn-text: var(--tg-theme-button-text-color, #fff);
+    --danger: var(--tg-theme-destructive-text-color, #e5484d);
+    --section: var(--tg-theme-section-bg-color, var(--bg));
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; background: var(--bg2); color: var(--text);
+         font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  .wrap { padding: 12px 12px 90px; max-width: 640px; margin: 0 auto; }
+  .card { background: var(--section); border-radius: 14px; padding: 12px; margin-bottom: 10px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  input[type=text], input[type=url] {
+    flex: 1; min-width: 0; padding: 11px 12px; border-radius: 10px; border: 1px solid transparent;
+    background: var(--bg2); color: var(--text); font-size: 15px; outline: none; }
+  input:focus { border-color: var(--btn); }
+  button { border: 0; border-radius: 10px; padding: 11px 14px; font-size: 15px; font-weight: 600;
+           background: var(--btn); color: var(--btn-text); cursor: pointer; }
+  button.ghost { background: var(--bg2); color: var(--link); font-weight: 500; padding: 8px 10px; font-size: 14px; }
+  button:disabled { opacity: .5; }
+  .label { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--hint); margin: 2px 2px 8px; }
+  .thumb { width: 100%; aspect-ratio: 16/9; object-fit: cover; border-radius: 10px; background: var(--bg2); display: block; }
+  .title { font-weight: 650; font-size: 16px; margin: 10px 0 2px; }
+  .meta { color: var(--hint); font-size: 13px; }
+  .seg { display: flex; background: var(--bg2); border-radius: 10px; padding: 3px; gap: 3px; }
+  .seg button { flex: 1; background: transparent; color: var(--text); font-weight: 500; padding: 8px 6px; font-size: 14px; }
+  .seg button.on { background: var(--section); box-shadow: 0 1px 3px rgba(0,0,0,.12); font-weight: 650; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { background: var(--bg2); color: var(--text); font-weight: 500; padding: 7px 10px; font-size: 14px; border-radius: 9px; }
+  .chip small { color: var(--hint); font-weight: 400; margin-left: 3px; }
+  .chip.on { background: var(--btn); color: var(--btn-text); }
+  .chip.on small { color: var(--btn-text); opacity: .8; }
+  .chip.warn small { color: var(--danger); }
+  .hidden { display: none !important; }
+  .times { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .times label { font-size: 12px; color: var(--hint); display: block; margin-bottom: 4px; }
+  .times input { width: 100%; text-align: center; font-variant-numeric: tabular-nums; font-size: 17px; }
+  .dual { position: relative; height: 36px; margin: 10px 4px 2px; }
+  .dual .track { position: absolute; top: 16px; left: 0; right: 0; height: 4px; border-radius: 2px; background: var(--bg2); }
+  .dual .fill { position: absolute; top: 16px; height: 4px; border-radius: 2px; background: var(--btn); }
+  .dual input[type=range] { position: absolute; left: 0; top: 6px; width: 100%; height: 24px; margin: 0;
+    -webkit-appearance: none; appearance: none; background: transparent; pointer-events: none; }
+  .dual input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; pointer-events: auto; width: 24px; height: 24px;
+    border-radius: 50%; background: var(--section); border: 3px solid var(--btn); box-shadow: 0 1px 4px rgba(0,0,0,.25); }
+  .dual input[type=range]::-moz-range-thumb { pointer-events: auto; width: 20px; height: 20px; border-radius: 50%;
+    background: var(--section); border: 3px solid var(--btn); }
+  .hintline { color: var(--hint); font-size: 13px; margin-top: 8px; display: flex; justify-content: space-between; gap: 8px; }
+  .chap { display: flex; gap: 10px; align-items: flex-start; padding: 9px 2px; border-bottom: 1px solid var(--bg2); cursor: pointer; }
+  .chap:last-child { border-bottom: 0; }
+  .chap .box { width: 22px; height: 22px; flex: none; border-radius: 6px; border: 2px solid var(--hint); display: grid; place-items: center; color: var(--btn-text); font-size: 14px; }
+  .chap.on .box { background: var(--btn); border-color: var(--btn); }
+  .chap .t { flex: 1; min-width: 0; }
+  .chap .tm { color: var(--hint); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .player { position: relative; width: 100%; aspect-ratio: 16/9; border-radius: 10px; overflow: hidden; background: #000; }
+  .player iframe, .player > div { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .summary { font-size: 14px; }
+  .summary b { font-variant-numeric: tabular-nums; }
+  .warn { color: var(--danger); }
+  .err { color: var(--danger); font-size: 14px; margin-top: 8px; }
+  .spinner { width: 22px; height: 22px; border: 3px solid var(--bg2); border-top-color: var(--btn); border-radius: 50%; animation: sp 0.8s linear infinite; margin: 0 auto; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .toggle { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 14px; cursor: pointer; }
+  .toggle input { width: 18px; height: 18px; accent-color: var(--btn); }
+  .fallback-btn { width: 100%; margin-top: 4px; }
+  .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: rgba(0,0,0,.82); color: #fff;
+           padding: 10px 16px; border-radius: 12px; font-size: 14px; z-index: 9; max-width: 90%; text-align: center; }
+</style>
+<style id="sb-style">
+  :root { color-scheme: dark; }
+  * { scrollbar-width: thin; scrollbar-color: rgba(140,104,220,.55) transparent; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(140,104,220,.45); border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(201,167,255,.75); background-clip: padding-box; border: 2px solid transparent; }
+  ::-webkit-scrollbar-corner { background: transparent; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="label">Ссылка на видео</div>
+    <form id="urlForm" class="row">
+      <input id="url" type="url" inputmode="url" placeholder="https://youtu.be/…" autocomplete="off">
+      <button id="go" type="submit">Найти</button>
+    </form>
+    <div id="err" class="err hidden"></div>
+  </div>
+
+  <div id="loading" class="card hidden"><div class="spinner"></div></div>
+
+  <div id="main" class="hidden">
+    <div class="card">
+      <div id="playerBox" class="player hidden"><div id="yt"></div></div>
+      <img id="thumb" class="thumb" alt="">
+      <div id="title" class="title"></div>
+      <div id="meta" class="meta"></div>
+    </div>
+
+    <div class="card">
+      <div class="label">Формат</div>
+      <div class="seg" id="modeSeg">
+        <button data-v="video" class="on">🎬 Видео</button>
+        <button data-v="audio">🎵 Аудио MP3</button>
+      </div>
+      <div id="qualityBox" style="margin-top:10px">
+        <div class="chips" id="quality"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">Что скачать</div>
+      <div class="seg" id="kindSeg">
+        <button data-v="full" class="on">Целиком</button>
+        <button data-v="range">Отрезок</button>
+        <button data-v="chapters" id="chapTab">Главы</button>
+      </div>
+
+      <div id="rangePanel" class="hidden" style="margin-top:12px">
+        <div class="times">
+          <div><label>Начало</label><input id="tStart" type="text" inputmode="decimal" value="0:00"></div>
+          <div><label>Конец</label><input id="tEnd" type="text" inputmode="decimal" value="0:00"></div>
+        </div>
+        <div class="dual">
+          <div class="track"></div><div class="fill" id="fill"></div>
+          <input type="range" id="rStart" min="0" max="100" step="1" value="0">
+          <input type="range" id="rEnd" min="0" max="100" step="1" value="100">
+        </div>
+        <div id="ytMark" class="row hidden" style="margin-top:6px">
+          <button class="ghost" id="markStart" style="flex:1">⏱ Начало = сейчас</button>
+          <button class="ghost" id="markEnd" style="flex:1">⏱ Конец = сейчас</button>
+        </div>
+        <div id="nudge" class="row" style="margin-top:6px; justify-content:space-between">
+          <button class="ghost" data-n="s,-5">−5с</button><button class="ghost" data-n="s,-1">−1с</button>
+          <button class="ghost" data-n="s,1">+1с</button>
+          <span class="meta">│</span>
+          <button class="ghost" data-n="e,-1">−1с</button><button class="ghost" data-n="e,1">+1с</button><button class="ghost" data-n="e,5">+5с</button>
+        </div>
+      </div>
+
+      <div id="chapPanel" class="hidden" style="margin-top:10px">
+        <div class="row" style="justify-content:space-between">
+          <span class="meta" id="chapCount"></span>
+          <button class="ghost" id="chapAll">Выбрать все</button>
+        </div>
+        <div id="chapList"></div>
+        <label class="toggle"><input type="checkbox" id="merge"> Одним файлом (от первой выбранной до последней)</label>
+      </div>
+    </div>
+
+    <div class="card hidden" id="adsCard">
+      <label class="toggle" style="margin-top:0"><input type="checkbox" id="noAds"> Вырезать рекламу из ролика</label>
+      <div class="meta" id="adsInfo" style="margin-top:6px"></div>
+    </div>
+
+    <div class="card hidden" id="trCard">
+      <label class="toggle" style="margin-top:0"><input type="checkbox" id="translate"> Перевести на русский</label>
+      <div class="seg hidden" id="voiceSeg" style="margin-top:8px"><button data-v="usual">Обычные голоса</button><button data-v="live">Живые голоса</button></div>
+      <div class="meta hidden" id="voiceHint" style="margin-top:6px">Живые голоса — только для роликов на английском.</div>
+      <div class="meta" style="margin-top:6px">Закадровая озвучка от Яндекса поверх приглушённого оригинала. Подготовка может занять несколько минут.</div>
+    </div>
+
+    <div class="card summary" id="summary"></div>
+    <button id="fallbackBtn" class="fallback-btn hidden">⬇️ Скачать в чат</button>
+  </div>
+</div>
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const tg = window.Telegram?.WebApp;
+const inTg = !!(tg && tg.initData);
+if (tg) { tg.ready(); tg.expand(); }
+
+const $ = id => document.getElementById(id);
+const S = { info: null, mode: 'video', height: null, kind: 'full', start: 0, end: 0, sel: new Set(),
+            limit: 50 * 1048576, limitMb: 50, max: 4096 * 1048576, links: false };
+let ytPlayer = null;
+
+function fmt(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
+}
+function parseT(v) {
+  v = String(v).trim().replace(',', '.');
+  if (!v) return null;
+  if (/^\d+(\.\d+)?$/.test(v)) return parseFloat(v);
+  const p = v.split(':').map(Number);
+  if (p.some(isNaN) || p.length > 3) return null;
+  return p.reduce((a, x) => a * 60 + x, 0);
+}
+function mb(b) { if (!b) return '?'; const m = b / 1048576; return m >= 1024 ? (m / 1024).toFixed(1) + ' ГБ' : (m >= 10 ? m.toFixed(0) : m.toFixed(1)) + ' МБ'; }
+function toast(t, ms = 2600) { const el = $('toast'); el.textContent = t; el.classList.remove('hidden'); clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.add('hidden'), ms); }
+function showErr(t) { const e = $('err'); e.textContent = t || ''; e.classList.toggle('hidden', !t); }
+function haptic(t = 'light') { try { tg?.HapticFeedback?.impactOccurred(t); } catch (e) {} }
+
+async function api(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...body, initData: tg?.initData || '' }) });
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(j.error || `Ошибка ${r.status}`);
+  return j;
+}
+
+function estimate(seconds) {
+  const i = S.info; if (!i || !i.duration) return null;
+  const frac = Math.min(1, (seconds ?? i.duration) / i.duration);
+  if (S.mode === 'audio') return i.audio_size ? i.audio_size * frac : null;
+  const s = i.sizes?.[String(S.height)];
+  return s ? s * frac : null;
+}
+function selSeconds() {
+  const i = S.info; if (!i) return 0;
+  if (S.kind === 'range') return Math.max(0, S.end - S.start);
+  if (S.kind === 'chapters') {
+    const idx = [...S.sel].sort((a, b) => a - b); if (!idx.length) return 0;
+    if ($('merge').checked) return i.chapters[idx.at(-1)].end - i.chapters[idx[0]].start;
+    return idx.reduce((a, k) => a + i.chapters[k].end - i.chapters[k].start, 0);
+  }
+  return i.duration || 0;
+}
+
+/* ---------- render ---------- */
+function renderQuality() {
+  const box = $('quality'); box.innerHTML = '';
+  const hs = S.info.heights || [];
+  $('qualityBox').classList.toggle('hidden', S.mode !== 'video' || !hs.length);
+  const secs = S.kind === 'chapters' && !$('merge').checked && S.sel.size
+    ? Math.max(...[...S.sel].map(k => S.info.chapters[k].end - S.info.chapters[k].start)) : selSeconds();
+  hs.forEach(h => {
+    const full = S.info.sizes?.[String(h)];
+    const est = full && S.info.duration ? full * Math.min(1, secs / S.info.duration) : null;
+    const b = document.createElement('button');
+    b.className = 'chip' + (h === S.height ? ' on' : '') + (est && est > S.max ? ' warn' : '');
+    b.innerHTML = `${h}p` + (est ? `<small>${mb(est)}${est > S.limit ? ' 📦' : ''}</small>` : '');
+    b.onclick = () => { S.height = h; haptic(); renderAll(); };
+    box.appendChild(b);
+  });
+}
+function renderAds() {
+  const i = S.info, a = i.ads;
+  $('adsCard').classList.toggle('hidden', !i.is_youtube);
+  $('noAds').checked = S.noAds;
+  $('adsInfo').textContent = !a ? 'По разметке SponsorBlock, если она есть для ролика.'
+    : !a.length ? 'В этом ролике реклама не отмечена в SponsorBlock.'
+    : `Отмечено в SponsorBlock: ${a.map(([s, e]) => `${fmt(s)}–${fmt(e)}`).join(', ')}`;
+}
+function renderVoice() {
+  for (const id of ['voiceSeg', 'voiceHint']) $(id).classList.toggle('hidden', !S.info.can_live || !$('translate').checked);
+  document.querySelectorAll('#voiceSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === S.voice));
+}
+function renderSummary() {
+  const secs = selSeconds();
+  let files = 1;
+  if (S.kind === 'chapters') files = $('merge').checked ? (S.sel.size ? 1 : 0) : S.sel.size;
+  let maxPart = secs;
+  if (S.kind === 'chapters' && !$('merge').checked && S.sel.size)
+    maxPart = Math.max(...[...S.sel].map(k => S.info.chapters[k].end - S.info.chapters[k].start));
+  const est = estimate(secs), estMax = estimate(maxPart);
+  const tooBig = estMax && estMax > S.max;
+  const over = !tooBig && estMax && estMax > S.limit;
+  const what = S.mode === 'audio' ? 'MP3' : (S.height ? S.height + 'p' : 'видео');
+  let html = `Будет: <b>${files}</b> файл(ов) · <b>${fmt(secs)}</b> · ${what}` + (est ? ` · ~<b>${mb(est)}</b>` : '');
+  if (tooBig) html += `<div class="warn" style="margin-top:6px">⚠️ Слишком большой файл (максимум ${mb(S.max)}) — выберите качество ниже, аудио или отрезок короче.</div>`;
+  else if (over) html += `<div style="margin-top:6px">📦 Больше ${S.limitMb} МБ — Telegram не даст боту отправить файл целиком, поэтому придёт ${S.links ? 'ссылка на скачивание и кнопка «прислать частями»' : 'частями'}.</div>`;
+  html += `<div class="meta" style="margin-top:6px">Файл придёт в чат с ботом.</div>`;
+  $('summary').innerHTML = html;
+  const ok = files > 0 && secs >= 1 && !tooBig;
+  if (inTg) {
+    tg.MainButton.setParams({ text: files > 1 ? `Скачать ${files} файла(ов)` : 'Скачать', is_visible: true, is_active: ok });
+  } else {
+    $('fallbackBtn').classList.remove('hidden'); $('fallbackBtn').disabled = !ok;
+  }
+}
+function renderRange() {
+  const d = S.info.duration || 0;
+  $('rStart').max = $('rEnd').max = d;
+  $('rStart').value = S.start; $('rEnd').value = S.end;
+  if (document.activeElement !== $('tStart')) $('tStart').value = fmt(S.start);
+  if (document.activeElement !== $('tEnd')) $('tEnd').value = fmt(S.end);
+  const a = d ? S.start / d * 100 : 0, b = d ? S.end / d * 100 : 100;
+  $('fill').style.left = a + '%'; $('fill').style.width = (b - a) + '%';
+}
+function renderChapters() {
+  const chs = S.info.chapters || [];
+  const list = $('chapList'); list.innerHTML = '';
+  chs.forEach((c, k) => {
+    const el = document.createElement('div');
+    el.className = 'chap' + (S.sel.has(k) ? ' on' : '');
+    el.innerHTML = `<div class="box">${S.sel.has(k) ? '✓' : ''}</div><div class="t"><div></div><div class="tm">${fmt(c.start)} – ${fmt(c.end)} · ${fmt(c.end - c.start)}</div></div>`;
+    el.querySelector('.t > div').textContent = c.title;
+    el.onclick = () => { S.sel.has(k) ? S.sel.delete(k) : S.sel.add(k); haptic(); renderAll();
+                         if (ytPlayer?.seekTo && S.sel.has(k)) ytPlayer.seekTo(c.start, true); };
+    list.appendChild(el);
+  });
+  $('chapCount').textContent = `Выбрано ${S.sel.size} из ${chs.length}`;
+  $('chapAll').textContent = S.sel.size === chs.length ? 'Снять все' : 'Выбрать все';
+}
+function renderAll() {
+  document.querySelectorAll('#modeSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === S.mode));
+  document.querySelectorAll('#kindSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === S.kind));
+  $('rangePanel').classList.toggle('hidden', S.kind !== 'range');
+  $('chapPanel').classList.toggle('hidden', S.kind !== 'chapters');
+  renderQuality(); renderRange(); renderChapters(); renderAds(); renderSummary();
+}
+
+/* ---------- load ---------- */
+function pickHeight() {
+  const hs = (S.info.heights || []).filter(h => h <= (S.info.auto_max || 720));
+  if (!hs.length) return (S.info.heights || [])[0] ?? null;
+  let best = hs[0];
+  for (const h of hs) { const s = S.info.sizes?.[String(h)]; if (!s || s <= S.limit * 0.92) best = h; }
+  return best;
+}
+async function load(url) {
+  showErr(''); $('main').classList.add('hidden'); $('loading').classList.remove('hidden');
+  if (inTg) tg.MainButton.hide();
+  try {
+    const i = await api('/api/info', { url });
+    S.info = i; S.limit = i.limit || S.limit; S.limitMb = i.limit_mb || S.limitMb;
+    S.max = i.max || S.max; S.links = !!i.links; S.noAds = !!i.no_ads; S.sel = new Set(); S.mode = 'video';
+    S.height = pickHeight(); S.start = 0; S.end = i.duration || 0;
+    const t = new URL(url, location.href).searchParams.get('t');
+    const tt = t ? parseT(t.replace(/s$/, '')) : null;
+    S.kind = 'full';
+    if (tt) { S.kind = 'range'; S.start = tt; S.end = Math.min(i.duration || tt + 60, tt + 60); }
+    $('title').textContent = i.title;
+    $('meta').textContent = [i.uploader, i.duration ? fmt(i.duration) : null, i.extractor,
+                             i.chapters?.length ? `глав: ${i.chapters.length}` : null].filter(Boolean).join(' · ');
+    $('trCard').classList.toggle('hidden', !i.can_translate); $('translate').checked = false; S.voice = 'usual'; renderVoice();
+    $('chapTab').classList.toggle('hidden', !i.chapters?.length);
+    $('thumb').src = i.thumbnail || ''; $('thumb').classList.toggle('hidden', !i.thumbnail);
+    setupPlayer(i);
+    $('main').classList.remove('hidden');
+    renderAll();
+  } catch (e) {
+    showErr(e.message);
+  } finally {
+    $('loading').classList.add('hidden');
+  }
+}
+
+/* ---------- YouTube player (для выбора таймингов) ---------- */
+function setupPlayer(i) {
+  $('ytMark').classList.toggle('hidden', !i.is_youtube);
+  $('playerBox').classList.toggle('hidden', !i.is_youtube);
+  if (!i.is_youtube) { if (ytPlayer?.destroy) { ytPlayer.destroy(); ytPlayer = null; } return; }
+  $('thumb').classList.add('hidden');
+  const make = () => {
+    if (ytPlayer?.loadVideoById) { ytPlayer.cueVideoById(i.id); return; }
+    ytPlayer = new YT.Player('yt', { videoId: i.id, playerVars: { playsinline: 1, rel: 0, modestbranding: 1 } });
+  };
+  if (window.YT?.Player) make();
+  else {
+    window.onYouTubeIframeAPIReady = make;
+    if (!document.getElementById('ytapi')) {
+      const s = document.createElement('script'); s.id = 'ytapi'; s.src = 'https://www.youtube.com/iframe_api';
+      s.onerror = () => { $('playerBox').classList.add('hidden'); $('ytMark').classList.add('hidden'); $('thumb').classList.remove('hidden'); };
+      document.head.appendChild(s);
+    }
+  }
+}
+function curTime() { try { return ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : null; } catch (e) { return null; } }
+
+/* ---------- events ---------- */
+$('urlForm').onsubmit = e => { e.preventDefault(); const u = $('url').value.trim(); if (u) { $('url').blur(); load(u); } };
+document.querySelectorAll('#modeSeg button').forEach(b => b.onclick = () => { S.mode = b.dataset.v; haptic(); renderAll(); });
+document.querySelectorAll('#kindSeg button').forEach(b => b.onclick = () => { S.kind = b.dataset.v; haptic(); renderAll(); });
+function clampRange(changed) {
+  const d = S.info.duration || 0;
+  S.start = Math.max(0, Math.min(S.start, d)); S.end = Math.max(0, Math.min(S.end, d));
+  if (S.end - S.start < 1) { if (changed === 's') S.start = Math.max(0, S.end - 1); else S.end = Math.min(d, S.start + 1); }
+}
+$('rStart').oninput = e => { S.start = +e.target.value; clampRange('s'); renderAll(); };
+$('rEnd').oninput = e => { S.end = +e.target.value; clampRange('e'); renderAll(); };
+$('rStart').onchange = () => ytPlayer?.seekTo?.(S.start, true);
+$('rEnd').onchange = () => ytPlayer?.seekTo?.(Math.max(0, S.end - 3), true);
+$('tStart').onchange = e => { const v = parseT(e.target.value); if (v != null) { S.start = v; clampRange('s'); } renderAll(); e.target.value = fmt(S.start); };
+$('tEnd').onchange = e => { const v = parseT(e.target.value); if (v != null) { S.end = v; clampRange('e'); } renderAll(); e.target.value = fmt(S.end); };
+$('markStart').onclick = () => { const t = curTime(); if (t != null) { S.start = t; clampRange('s'); haptic('medium'); renderAll(); } };
+$('markEnd').onclick = () => { const t = curTime(); if (t != null) { S.end = t; clampRange('e'); haptic('medium'); renderAll(); } };
+document.querySelectorAll('#nudge [data-n]').forEach(b => b.onclick = () => {
+  const [w, d] = b.dataset.n.split(','); if (w === 's') { S.start += +d; clampRange('s'); ytPlayer?.seekTo?.(S.start, true); }
+  else { S.end += +d; clampRange('e'); } haptic(); renderAll(); });
+$('chapAll').onclick = () => { const n = S.info.chapters.length; S.sel = S.sel.size === n ? new Set() : new Set([...Array(n).keys()]); renderAll(); };
+$('translate').onchange = () => { haptic(); renderVoice(); };
+document.querySelectorAll('#voiceSeg button').forEach(b => b.onclick = () => { S.voice = b.dataset.v; haptic(); renderVoice(); });
+$('merge').onchange = () => renderAll();
+$('noAds').onchange = e => { S.noAds = e.target.checked; haptic(); };
+
+let sending = false;
+async function submit() {
+  if (sending || !S.info) return;
+  sending = true;
+  if (inTg) tg.MainButton.showProgress();
+  try {
+    const body = { url: S.info.url, mode: S.mode, height: S.height, kind: S.kind };
+    if (S.info.is_youtube) body.no_ads = S.noAds;
+    if (S.info.can_translate) body.translate = $('translate').checked ? S.voice : '';
+    if (S.kind === 'range') { body.start = S.start; body.end = S.end; }
+    if (S.kind === 'chapters') { body.chapters = [...S.sel].sort((a, b) => a - b); body.merge = $('merge').checked; }
+    const r = await api('/api/download', body);
+    try { tg?.HapticFeedback?.notificationOccurred('success'); } catch (e) {}
+    toast(`✅ В очереди: ${r.files} файл(ов). Файлы придут в чат с ботом.`, 3500);
+  } catch (e) {
+    try { tg?.HapticFeedback?.notificationOccurred('error'); } catch (x) {}
+    if (inTg) tg.showAlert(e.message); else toast(e.message);
+  } finally {
+    sending = false;
+    if (inTg) tg.MainButton.hideProgress();
+  }
+}
+if (inTg) tg.MainButton.onClick(submit);
+$('fallbackBtn').onclick = submit;
+
+const pre = new URLSearchParams(location.search).get('u');
+if (pre) { $('url').value = pre; load(pre); }
+if (!inTg) showErr('Откройте это приложение из Telegram-бота, чтобы скачивать.');
+</script>
+</body>
+</html>
