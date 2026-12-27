@@ -291,7 +291,8 @@ async def remove_ads(job: Job, path: str, rng: tuple | None, prog: dict) -> str:
     try:
         cut = await asyncio.to_thread(sponsor.cut, path, ads, rng)
     except Exception:  # noqa: BLE001
-        log.exception("sponsor cut failed: job %s", job.id)
+        if not job.cancel.is_set():
+            log.exception("sponsor cut failed: job %s", job.id)
         return "⚠️ Не удалось вырезать рекламу"
     if cut < 1:
         return "🚫 Весь отрезок отмечен как реклама — оставил как есть"
@@ -371,7 +372,7 @@ async def run_split(token: str, meta: dict, path: str):
             while not cutting.done():
                 await asyncio.wait([cutting], timeout=0.5)
                 if job.cancel.is_set():
-                    dl._kill_ffmpeg(out)
+                    dl.kill_ffmpeg(out)
             parts = await cutting
             n = len(parts)
             for i, p in enumerate(parts, 1):
@@ -425,6 +426,14 @@ async def share_janitor():
         await asyncio.sleep(1800)
 
 
+async def stop_on_cancel(job: Job, folder: str):
+    """После отмены останавливает ffmpeg в папке отрезка: скачивание, перевод, вырезание рекламы."""
+    while True:
+        await asyncio.sleep(1)
+        if job.cancel.is_set():
+            await asyncio.to_thread(dl.kill_ffmpeg, folder)
+
+
 async def run_job(job: Job):
     title = job.info["title"]
     try:
@@ -464,6 +473,7 @@ async def run_job(job: Job):
                     est = None
                 prog: dict = {"phase": "start", "est": est}
                 ticker = asyncio.create_task(progress_loop(status, job, prog, label, i, n))
+                stopper = asyncio.create_task(stop_on_cancel(job, tmp))
                 try:
                     path = await asyncio.to_thread(dl.download, job.info["url"], tmp, job.mode,
                                                    height, rng, name, prog, job.cancel,
@@ -487,6 +497,7 @@ async def run_job(job: Job):
                     sent += 1
                 finally:
                     ticker.cancel()
+                    stopper.cancel()
                     shutil.rmtree(tmp, ignore_errors=True)
         try:
             await status.delete()

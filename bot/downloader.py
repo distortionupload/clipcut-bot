@@ -379,8 +379,8 @@ def download(url: str, out_dir: str, mode: str, height: int | None,
     raise last_err or RuntimeError("no route")
 
 
-def _kill_ffmpeg(out_dir: str) -> None:
-    """Останавливает ffmpeg, который пишет в папку этой задачи (yt-dlp сам его при отмене не прерывает)."""
+def kill_ffmpeg(out_dir: str) -> None:
+    """Останавливает ffmpeg, который работает в папке этой задачи (сам он при отмене не прерывается)."""
     for p in glob.glob("/proc/[0-9]*/cmdline"):
         try:
             with open(p, "rb") as f:
@@ -453,9 +453,6 @@ def _download(url: str, out_dir: str, mode: str, height: int | None,
         # ffmpeg (section cuts, some sites) reports no byte progress: follow the growing file instead
         t0 = None
         while not stop.wait(1.0):
-            if cancel.is_set():
-                _kill_ffmpeg(out_dir)
-                continue
             if progress.get("phase") not in ("start", "download") or progress.get("hooked"):
                 continue
             try:
