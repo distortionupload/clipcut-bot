@@ -225,26 +225,58 @@ def make_caption(info: dict, label: str = "", rng: tuple | None = None, extra: s
 
 
 async def send_file(chat_id: int, mode: str, path: str, caption: str, performer: str | None = None,
-                    info: dict | None = None, label: str = ""):
+                    info: dict | None = None, label: str = "", cancel: threading.Event | None = None) -> Message:
     meta = await asyncio.to_thread(dl.probe, path)
     if mode == "audio":
         title = os.path.splitext(os.path.basename(path))[0][:64]
         thumb = None
         if info:
             thumb, title, performer = await asyncio.to_thread(dl.prepare_audio, path, info, label)
-        await bot.send_audio(chat_id, FSInputFile(path), caption=caption,
-                             title=title, performer=performer or None, duration=meta.get("duration"),
-                             thumbnail=FSInputFile(thumb) if thumb else None,
-                             request_timeout=1800)
-        return
+        if cancel and cancel.is_set():
+            raise dl.Cancelled()
+        return await bot.send_audio(chat_id, FSInputFile(path), caption=caption,
+                                    title=title, performer=performer or None, duration=meta.get("duration"),
+                                    thumbnail=FSInputFile(thumb) if thumb else None,
+                                    request_timeout=1800)
+    if cancel and cancel.is_set():
+        raise dl.Cancelled()
     try:
-        await bot.send_video(chat_id, FSInputFile(path), caption=caption, supports_streaming=True,
-                             width=meta.get("width"), height=meta.get("height"),
-                             duration=meta.get("duration"), request_timeout=1800)
+        return await bot.send_video(chat_id, FSInputFile(path), caption=caption, supports_streaming=True,
+                                    width=meta.get("width"), height=meta.get("height"),
+                                    duration=meta.get("duration"), request_timeout=1800)
     except TelegramEntityTooLarge:
         raise
     except TelegramBadRequest:
-        await bot.send_document(chat_id, FSInputFile(path), caption=caption, request_timeout=1800)
+        if cancel and cancel.is_set():
+            raise dl.Cancelled()
+        return await bot.send_document(chat_id, FSInputFile(path), caption=caption, request_timeout=1800)
+
+
+DROPPING: set[asyncio.Task] = set()  # держит ссылки, иначе задачи может убрать сборщик мусора
+
+
+async def drop_sent(sending: asyncio.Task):
+    """Удаляет из чата файл, который дошёл уже после отмены."""
+    try:
+        msg = await sending
+    except Exception:  # noqa: BLE001 — не отправился, удалять нечего
+        return
+    try:
+        await msg.delete()
+    except Exception:  # noqa: BLE001
+        log.exception("cancelled file not deleted: chat %s", msg.chat.id)
+
+
+async def send_or_cancel(job: Job, sending: asyncio.Task):
+    """Ждёт отправку. При отмене освобождает очередь сразу: начатую загрузку сервер Bot API прервать не умеет."""
+    while not sending.done():
+        await asyncio.wait([sending], timeout=0.5)
+        if job.cancel.is_set() and not sending.done():
+            t = asyncio.create_task(drop_sent(sending))
+            DROPPING.add(t)
+            t.add_done_callback(DROPPING.discard)
+            raise dl.Cancelled()
+    await sending
 
 
 async def remove_ads(job: Job, path: str, rng: tuple | None, prog: dict) -> str:
@@ -325,26 +357,47 @@ async def offer_big(chat_id: int, user_id: int, mode: str, path: str, caption: s
 async def run_split(token: str, meta: dict, path: str):
     chat_id = meta["chat_id"]
     out = os.path.join(WORK_DIR, f"split_{token}")
-    status = await bot.send_message(chat_id, "✂️ Режу файл на части…")
+    # в JOBS — чтобы работали кнопка «Отмена» и /cancel
+    job = Job(new_id(), meta["user_id"], chat_id, {}, meta.get("mode", "video"), None, [])
+    JOBS[job.id] = job
+    status = None
+    sent = 0
     try:
+        status = await bot.send_message(chat_id, "✂️ Режу файл на части…", reply_markup=cancel_kb(job.id))
         async with SEM:
-            parts = await asyncio.to_thread(dl.split_file, path, LIMIT, out)
+            if job.cancel.is_set():
+                raise dl.Cancelled()
+            cutting = asyncio.create_task(asyncio.to_thread(dl.split_file, path, LIMIT, out))
+            while not cutting.done():
+                await asyncio.wait([cutting], timeout=0.5)
+                if job.cancel.is_set():
+                    dl._kill_ffmpeg(out)
+            parts = await cutting
             n = len(parts)
             for i, p in enumerate(parts, 1):
-                await safe_edit(status, f"📤 Отправляю часть {i} из {n}…")
-                await send_file(chat_id, meta.get("mode", "video"), p,
-                                f"📦 <b>Часть {i} из {n}</b>\n" + meta.get("caption", ""),
-                                meta.get("performer"))
+                if job.cancel.is_set():
+                    raise dl.Cancelled()
+                await safe_edit(status, f"📤 Отправляю часть {i} из {n}…", cancel_kb(job.id))
+                await send_or_cancel(job, asyncio.create_task(
+                    send_file(chat_id, job.mode, p, f"📦 <b>Часть {i} из {n}</b>\n" + meta.get("caption", ""),
+                              meta.get("performer"), cancel=job.cancel)))
+                sent += 1
         try:
             await status.delete()
         except TelegramBadRequest:
             pass
     except Exception as e:  # noqa: BLE001
-        log.exception("split %s failed", token)
-        await safe_edit(status, f"❌ Не удалось отправить частями: {esc(short_error(e))}")
+        if job.cancel.is_set():
+            text = f"❌ Отменено. Отправлено частей: {sent}"
+        else:
+            log.exception("split %s failed", token)
+            text = f"❌ Не удалось отправить частями: {esc(short_error(e))}"
+        if status:
+            await safe_edit(status, text)
     finally:
         shutil.rmtree(out, ignore_errors=True)
         SPLITTING.discard(token)
+        JOBS.pop(job.id, None)
 
 
 async def share_janitor():
@@ -426,8 +479,9 @@ async def run_job(job: Job):
                         await offer_big(job.chat_id, job.user_id, job.mode, path, cap, performer)
                     else:
                         try:
-                            await send_file(job.chat_id, job.mode, path, cap, performer,
-                                            info=job.info, label=label)
+                            await send_or_cancel(job, asyncio.create_task(
+                                send_file(job.chat_id, job.mode, path, cap, performer,
+                                          info=job.info, label=label, cancel=job.cancel)))
                         except TelegramEntityTooLarge:
                             await offer_big(job.chat_id, job.user_id, job.mode, path, cap, performer)
                     sent += 1

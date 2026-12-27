@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -13,6 +14,7 @@ import time
 import yt_dlp
 from yt_dlp.utils import download_range_func
 
+import chunkfeed  # noqa: F401  (подменяет чтение ffmpeg с YouTube)
 import sponsor
 import translate
 from utils import safe_name
@@ -377,6 +379,18 @@ def download(url: str, out_dir: str, mode: str, height: int | None,
     raise last_err or RuntimeError("no route")
 
 
+def _kill_ffmpeg(out_dir: str) -> None:
+    """Останавливает ffmpeg, который пишет в папку этой задачи (yt-dlp сам его при отмене не прерывает)."""
+    for p in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(p, "rb") as f:
+                args = f.read().split(b"\0")
+            if os.path.basename(args[0]) == b"ffmpeg" and any(os.fsencode(out_dir + os.sep) in a for a in args):
+                os.kill(int(p.split("/")[2]), signal.SIGKILL)
+        except OSError:  # процесс уже завершился
+            pass
+
+
 def _download(url: str, out_dir: str, mode: str, height: int | None,
               section: tuple[float, float] | None, name: str,
               progress: dict, cancel: threading.Event, route: str) -> str:
@@ -439,6 +453,9 @@ def _download(url: str, out_dir: str, mode: str, height: int | None,
         # ffmpeg (section cuts, some sites) reports no byte progress: follow the growing file instead
         t0 = None
         while not stop.wait(1.0):
+            if cancel.is_set():
+                _kill_ffmpeg(out_dir)
+                continue
             if progress.get("phase") not in ("start", "download") or progress.get("hooked"):
                 continue
             try:
