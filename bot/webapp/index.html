@@ -331,7 +331,7 @@ async function load(url) {
   try {
     const i = await api('/api/info', { url });
     S.info = i; S.limit = i.limit || S.limit; S.limitMb = i.limit_mb || S.limitMb;
-    S.max = i.max || S.max; S.links = !!i.links; S.noAds = !!i.no_ads; S.sel = new Set(); S.mode = 'video';
+    S.max = i.max || S.max; S.links = !!i.links; S.noAds = !!i.no_ads; S.sel = new Set(); S.mode = i.is_track ? 'audio' : 'video';
     S.height = pickHeight(); S.start = 0; S.end = i.duration || 0;
     const t = new URL(url, location.href).searchParams.get('t');
     const tt = t ? parseT(t.replace(/s$/, '')) : null;
@@ -339,7 +339,7 @@ async function load(url) {
     if (tt) { S.kind = 'range'; S.start = tt; S.end = Math.min(i.duration || tt + 60, tt + 60); }
     $('title').textContent = i.title;
     $('meta').textContent = [i.uploader, i.duration ? fmt(i.duration) : null, i.extractor,
-                             i.chapters?.length ? `глав: ${i.chapters.length}` : null].filter(Boolean).join(' · ');
+                             i.chapters?.length ? `глав: ${i.chapters.length}` : null, i.was_clip ? 'трек вместо клипа' : null].filter(Boolean).join(' · ');
     $('trCard').classList.toggle('hidden', !i.can_translate); $('translate').checked = false; S.voice = 'usual'; renderVoice();
     $('chapTab').classList.toggle('hidden', !i.chapters?.length);
     $('thumb').src = i.thumbnail || ''; $('thumb').classList.toggle('hidden', !i.thumbnail);

@@ -107,6 +107,13 @@ async def main():
     assert len(b.WAITING) == 1; await due(); assert not b.WAITING and log[-1] == "CARD"
     assert not await b.put_off_web(u, "https://youtu.be/b", ValueError("x"))
     await mini_app(bad)
+    # YouTube Music: обычная ссылка даёт трек в MP3, а ссылка со временем — сам клип
+    b.dl.ytmusic.find_track = lambda url, px: (url.replace("clip", "song"), True) if "music." in url else (url, False)
+    shown = []; b.card_text = lambda r: shown.append(r) or "CARD"
+    await b.on_text(msg("https://music.youtube.com/watch?v=clip").as_(b.bot))
+    assert calls[-1].endswith("song") and shown[-1].mode == "audio" and shown[-1].info["was_clip"]
+    await b.on_text(msg("https://music.youtube.com/watch?v=clip&t=30").as_(b.bot))
+    assert calls[-1].endswith("clip&t=30") and shown[-1].mode == "video"
     # /cancel и лимит
     b.WAITING.update({str(i): {"user_id": 7} for i in range(b.MAX_WAITING)})
     assert not await b.put_off(BLOCK, msg(), 7, 0, "t", {})

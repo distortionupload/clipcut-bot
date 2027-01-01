@@ -16,6 +16,7 @@ from yt_dlp.utils import download_range_func
 
 import chunkfeed  # noqa: F401  (подменяет чтение ffmpeg с YouTube)
 import sponsor
+import ytmusic
 import translate
 from utils import safe_name
 
@@ -319,6 +320,19 @@ def get_info(url: str, ttl: float = 900) -> dict:
         _info_cache[url] = (now, summary)
         _info_cache[summary["url"]] = (now, summary)
     return summary
+
+
+def get_info_track(url: str) -> dict:
+    """Как get_info, но для ссылки YouTube Music вместо клипа по возможности берёт трек с обложкой."""
+    proxies = [None if r == "direct" else r for r in routes_for(url) if r == "direct" or "://" in r]
+    track, is_track = ytmusic.find_track(url, proxies)
+    try:
+        info = get_info(track)
+    except yt_dlp.utils.DownloadError as e:
+        if track == url or is_bot_block(e):
+            raise
+        return get_info(url)
+    return info | {"is_track": True, "was_clip": track != url} if is_track else info
 
 
 def estimate(summary: dict, mode: str, height: int | None, seconds: float | None) -> float | None:

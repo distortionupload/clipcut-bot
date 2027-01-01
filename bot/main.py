@@ -682,6 +682,8 @@ def card_text(r: Req) -> str:
         meta.append(f"⏱ {fmt_time(i['duration'])}")
     if meta:
         t += " · ".join(meta) + "\n"
+    if i.get("was_clip"):
+        t += "💿 Вместо клипа нашёл трек с обложкой. Нужен клип — замените в ссылке music на www\n"
     if i.get("chapters"):
         t += f"📑 Глав: {len(i['chapters'])}\n"
     if r.mode == "audio":
@@ -868,14 +870,16 @@ async def on_text(m: Message, attempt: int = 0):
     rest = m.text.replace(url, " ").strip()
     wait = await m.answer("🔍 Получаю информацию о видео…", disable_notification=attempt > 0)
     try:
-        info = await asyncio.to_thread(dl.get_info, url)
+        # время в сообщении или в ссылке относится к клипу, тогда его и берём
+        timed = parse_ranges(rest) or youtube_start(url)
+        info = await asyncio.to_thread(dl.get_info if timed else dl.get_info_track, url)
     except Exception as e:  # noqa: BLE001
         log.info("info failed for %s: %s", url, e)
         if not await put_off(e, wait, uid, attempt, url, dump_msg(m)):
             await safe_edit(wait, f"❌ {esc(short_error(e))}")
         return
 
-    r = Req(new_id(), uid, info)
+    r = Req(new_id(), uid, info, mode="audio" if info.get("is_track") else "video")
     store_req(r)
 
     if rest and parse_ranges(rest):
@@ -995,7 +999,7 @@ async def handle_many(m: Message, links: list, total: int, attempt: int = 0):
         if k > 1:
             await safe_edit(wait, f"🔍 Получаю информацию… {k}/{len(links)}")
         try:
-            info = await asyncio.to_thread(dl.get_info, url)
+            info = await asyncio.to_thread(dl.get_info if tail and parse_ranges(tail) else dl.get_info_track, url)
         except Exception as e:  # noqa: BLE001
             log.info("info failed for %s: %s", url, e)
             items.append({"url": url, "err": short_error(e)})
@@ -1003,7 +1007,7 @@ async def handle_many(m: Message, links: list, total: int, attempt: int = 0):
                 blocked.append((items[-1], f"{url} {tail}"))
                 block = e
             continue
-        r = Req(new_id(), uid, info)
+        r = Req(new_id(), uid, info, mode="audio" if info.get("is_track") else "video")
         store_req(r)
         it = {"url": url, "info": info, "rid": r.id}
         rngs = parse_ranges(tail) if tail else None

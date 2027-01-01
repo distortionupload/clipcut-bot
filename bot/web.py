@@ -91,7 +91,7 @@ async def start(bot, token, host, port, allowed, enqueue, cfg: dict, share_dir: 
         if not url:
             return web.json_response({"error": "Нужна ссылка на видео"}, status=400)
         try:
-            info = await asyncio.to_thread(dl.get_info, url)
+            info = await asyncio.to_thread(dl.get_info_track, url)
         except Exception as e:  # noqa: BLE001
             return await info_error(user, url, e)
         return web.json_response(info | cfg | {"no_ads": sponsor.enabled(int(user["id"]))})
