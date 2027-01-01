@@ -107,10 +107,15 @@ def is_ru(url: str) -> bool:
     return any(host == h or host.endswith("." + h) for h in RU_HOSTS)
 
 
+def is_unavailable(e: BaseException | None) -> bool:
+    """Так YouTube отвечает и на видео, которого нет только в стране этого выхода."""
+    return "this video is not available" in str(e).lower()
+
+
 def should_try_next(e: BaseException, route: str) -> bool:
     """Пробовать следующий маршрут? Для YouTube — при проверке на бота; для остальных сайтов —
     при гео-блокировке/сетевых ошибках, а после неудачного российского выхода — всегда."""
-    if is_bot_block(e):
+    if is_bot_block(e) or is_unavailable(e):
         return True
     t = str(e).lower()
     if "private video" in t or "unsupported url" in t:
@@ -302,7 +307,7 @@ def get_info(url: str, ttl: float = 900) -> dict:
                         info = ydl.extract_info(info["url"], download=False)
             break
         except yt_dlp.utils.DownloadError as e:
-            last_err = e
+            last_err = last_err if is_unavailable(last_err) else e  # «недоступно» важнее проверки на бота: ждать нечего
             if not should_try_next(e, route):
                 raise
             log.info("info %s: route %s failed (%s), next", url, route, str(e)[:80])
@@ -325,14 +330,23 @@ def get_info(url: str, ttl: float = 900) -> dict:
 def get_info_track(url: str) -> dict:
     """Как get_info, но для ссылки YouTube Music вместо клипа по возможности берёт трек с обложкой."""
     proxies = [None if r == "direct" else r for r in routes_for(url) if r == "direct" or "://" in r]
-    track, is_track = ytmusic.find_track(url, proxies)
+    track, is_track, song = ytmusic.find_track(url, proxies)
     try:
         info = get_info(track)
     except yt_dlp.utils.DownloadError as e:
-        if track == url or is_bot_block(e):
+        if track == url:
             raise
-        return get_info(url)
-    return info | {"is_track": True, "was_clip": track != url} if is_track else info
+        log.info("track %s failed (%s), back to the clip", track, str(e)[:80])
+        info = get_info(url)
+        if not song["same_sound"]:
+            return info
+        # трек в стране выхода не отдают: звук берём из клипа, обложку и подписи — из трека
+        return info | {"is_track": True, "was_clip": True, "clip_sound": True, "cover_id": song["id"], "title": song["title"],
+                       "track": song["title"], "artist": song["artist"], "uploader": song["artist"], "album": song["album"],
+                       "thumbnail": f"https://i.ytimg.com/vi/{song['id']}/hqdefault.jpg"}
+    if not is_track:
+        return info
+    return info | {"is_track": True, "was_clip": track != url} | ({"artist": song["artist"]} if song else {})
 
 
 def estimate(summary: dict, mode: str, height: int | None, seconds: float | None) -> float | None:
@@ -381,7 +395,7 @@ def download(url: str, out_dir: str, mode: str, height: int | None,
         except yt_dlp.utils.DownloadError as e:
             if cancel.is_set():
                 raise Cancelled() from e
-            last_err = e
+            last_err = last_err if is_unavailable(last_err) else e  # «недоступно» важнее проверки на бота: ждать нечего
             if not should_try_next(e, r) and "403" not in str(e):
                 raise
             log.info("download %s: route %s failed (%s), next", url, r, str(e)[:80])
@@ -595,6 +609,8 @@ def _music_fields(info: dict, url: str, extractor: str) -> dict:
     yt = extractor.lower().startswith("youtube")
     track = (info.get("track") or "").strip()
     artist = (info.get("artist") or ", ".join(info.get("artists") or []) or info.get("creator") or "").strip()
+    if yt and info.get("album") and info.get("artists"):  # дальше в списке авторы текста и музыки
+        artist = info["artists"][0].strip()
     is_music = yt and bool(info.get("id")) and (bool(track and artist) or "music.youtube.com" in (url or ""))
     return {
         "track": track, "artist": artist,
@@ -621,7 +637,7 @@ def _cover(info: dict, out_dir: str) -> tuple[str | None, str | None]:
     in the 16:9 preview, so a centre square crop gives the album cover."""
     import subprocess
     src = os.path.join(out_dir, "_cover_src.jpg")
-    vid = info.get("id")
+    vid = info.get("cover_id") or info.get("id")
     urls = ([f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg", f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"]
             if info.get("is_youtube") and vid else [])
     if info.get("thumbnail"):

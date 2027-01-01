@@ -28,6 +28,32 @@ async def due():
     b.save_waiting(); b.WAITING.clear(); b.load_waiting()  # как после перезапуска
     w = b.WAITING.pop(next(iter(b.WAITING))); await b.retry_one(w)
 
+def routes():
+    """Видео нет в стране первого выхода: берём следующий; нет нигде — это не отказ «не бот», откладывать нечего."""
+    dl, real, old = b.dl, b.dl.yt_dlp.YoutubeDL, b.dl.YT_ROUTES
+    err, used = {}, []
+    class Y:
+        def __init__(self, o): self.p = o.get("proxy", "direct")
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def extract_info(self, url, download):
+            used.append(self.p)
+            if self.p in err: raise dl.yt_dlp.utils.DownloadError(err[self.p])
+            return {"id": "v", "title": "T", "webpage_url": url, "extractor_key": "Youtube", "formats": [], "duration": 5}
+    gone = "Video unavailable. This video is not available"
+    dl.yt_dlp.YoutubeDL, dl.YT_ROUTES, dl.sponsor.segments = Y, ["http://a:1", "http://b:1", "direct"], lambda s: None
+    who = lambda **k: dl._music_fields({"id": "v", "track": "T", "artists": ["A", "B", "C"], **k}, "", "Youtube")["artist"]
+    assert who(album="L") == "A" and who() == "A, B, C"
+    try:
+        err["http://a:1"] = gone
+        assert dl.get_info("https://www.youtube.com/watch?v=1")["route"] == "http://b:1" and used == ["http://a:1", "http://b:1"]
+        err.update({"http://b:1": gone, "direct": "Sign in to confirm you're not a bot"})
+        try: dl.get_info("https://www.youtube.com/watch?v=2"); raise SystemExit("нет ошибки")
+        except dl.yt_dlp.utils.DownloadError as e: assert not dl.is_bot_block(e)
+    finally:
+        dl.yt_dlp.YoutubeDL, dl.YT_ROUTES = real, old
+
+
 async def mini_app(bad):
     """Настоящий HTTP-запрос к Mini App с подписанными initData."""
     import hashlib, hmac, json, urllib.parse, aiohttp, web
@@ -108,10 +134,13 @@ async def main():
     assert not await b.put_off_web(u, "https://youtu.be/b", ValueError("x"))
     await mini_app(bad)
     # YouTube Music: обычная ссылка даёт трек в MP3, а ссылка со временем — сам клип
-    b.dl.ytmusic.find_track = lambda url, px: (url.replace("clip", "song"), True) if "music." in url else (url, False)
+    b.dl.ytmusic.find_track = lambda url, px: (url.replace("clip", "song"), True, {"id": "S", "title": "Song", "artist": "A", "album": "B", "same_sound": True}) if "music." in url else (url, False, None)
     shown = []; b.card_text = lambda r: shown.append(r) or "CARD"
     await b.on_text(msg("https://music.youtube.com/watch?v=clip").as_(b.bot))
     assert calls[-1].endswith("song") and shown[-1].mode == "audio" and shown[-1].info["was_clip"]
+    bad.add("https://music.youtube.com/watch?v=song")  # трек не отдают: звук клипа с обложкой трека
+    await b.on_text(msg("https://music.youtube.com/watch?v=clip").as_(b.bot)); bad.clear(); i = shown[-1].info
+    assert i["clip_sound"] and i["cover_id"] == "S" and i["title"] == "Song" and i["url"] == info["url"] and not b.WAITING
     await b.on_text(msg("https://music.youtube.com/watch?v=clip&t=30").as_(b.bot))
     assert calls[-1].endswith("clip&t=30") and shown[-1].mode == "video"
     # /cancel и лимит
@@ -119,4 +148,5 @@ async def main():
     assert not await b.put_off(BLOCK, msg(), 7, 0, "t", {})
     await b.cmd_cancel(msg("/cancel").as_(b.bot)); assert not b.WAITING and "10" in log[-1]
     print("ok")
+routes()
 asyncio.run(main())

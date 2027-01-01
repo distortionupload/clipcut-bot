@@ -85,27 +85,32 @@ def parse_songs(r: dict) -> list[dict]:
         vid = (i.get("playlistItemData") or {}).get("videoId")
         if vid and len(cols) > 1:
             by = [x.strip() for x in cols[1].split("•")]
-            out.append({"id": vid, "title": cols[0], "artists": re.split(r",\s*|\s+и\s+|\s*&\s*", by[0]) + [by[0]], "len": secs(by[-1])})
+            out.append({"id": vid, "title": cols[0], "artists": re.split(r",\s*|\s+и\s+|\s*&\s*", by[0]) + [by[0]], "len": secs(by[-1]),
+                        "album": by[1] if len(by) > 2 else ""})
     return out
 
 
-def find_track(url: str, proxies: list) -> tuple[str, bool]:
-    """(ссылка, это трек). Ссылка меняется, только если вместо клипа нашёлся трек."""
+def find_track(url: str, proxies: list) -> tuple[str, bool, dict | None]:
+    """(ссылка, это трек, найденная песня). Ссылка меняется, только если вместо клипа нашёлся трек.
+    У песни same_sound — длина почти как у клипа, звук можно взять и из него."""
     vid = video_id(url)
     if not vid:
-        return url, False
-    for proxy in proxies:
+        return url, False, None
+    clip = None
+    for proxy in proxies:  # каталог зависит от страны: чего нет через один выход, может быть через другой
         try:
-            clip = parse_clip(_post("next", {"videoId": vid}, proxy))
+            clip = clip or parse_clip(_post("next", {"videoId": vid}, proxy))
             if not clip or clip["track"]:
-                return url, bool(clip)
+                return url, bool(clip), None
             songs = parse_songs(_post("search", {"query": f"{clip['by']} {clip['title']}"[:200], "params": SONGS}, proxy))
             hit = next((s for s in songs[:8] if matches(clip, s)), None)
-            log.info("clip %s -> track %s", vid, hit and hit["id"])
-            return (f"https://music.youtube.com/watch?v={hit['id']}", True) if hit else (url, False)
+            log.info("clip %s via %s -> track %s", vid, proxy, hit and hit["id"])
+            if hit:
+                return (f"https://music.youtube.com/watch?v={hit['id']}", True,
+                        hit | {"artist": hit["artists"][-1], "same_sound": abs(hit["len"] - clip["len"]) <= 5})
         except Exception as e:  # noqa: BLE001
             log.info("track for %s via %s: %s", vid, proxy, str(e)[:80])
-    return url, False
+    return url, False, None
 
 
 if __name__ == "__main__":  # проверка правил без сети
@@ -118,5 +123,17 @@ if __name__ == "__main__":  # проверка правил без сети
     assert not matches(c("Shape of You (Live)", "Ed Sheeran", "3:54"), s("Shape of You", "Ed Sheeran", "3:54"))
     assert not matches(c("Shape of You", "Ed Sheeran", "3:54"), s("Shape of You (Remix)", "Ed Sheeran", "3:54"))
     assert video_id("https://music.youtube.com/watch?v=oXVQgHww8Q4&si=1") == "oXVQgHww8Q4" and not video_id("https://www.youtube.com/watch?v=oXVQgHww8Q4")
+    global_post, asked = _post, []
+    def _post(path, body, proxy):
+        asked.append((path, proxy))
+        row = lambda *c: [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": x}]}}} for x in c]
+        if path == "next":
+            return {"playlistPanelVideoRenderer": {"title": {"runs": [{"text": "Lights Out"}]}, "longBylineText": {"runs": [{"text": "Roller Derby • 1"}]},
+                                                   "lengthText": {"runs": [{"text": "2:51"}]}}}
+        return {"musicResponsiveListItemRenderer": {"playlistItemData": {"videoId": "uTvJNZH6XNM"}, "flexColumns": row("Lights Out", "Roller Derby • Album • 2:52")}} if proxy is None else {}
+    got = find_track("https://music.youtube.com/watch?v=RZeyYk_sdrY", ["ru", None])
+    assert got[:2] == ("https://music.youtube.com/watch?v=uTvJNZH6XNM", True) and got[2]["album"] == "Album" and got[2]["same_sound"]
+    assert asked == [("next", "ru"), ("search", "ru"), ("search", None)]
+    _post = global_post
     assert secs("1:02:03") == 3723 and secs("") == 0 and secs(None) == 0 and not inside([], ["a"])
     print("ok")

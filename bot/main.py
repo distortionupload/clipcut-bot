@@ -683,7 +683,8 @@ def card_text(r: Req) -> str:
     if meta:
         t += " · ".join(meta) + "\n"
     if i.get("was_clip"):
-        t += "💿 Вместо клипа нашёл трек с обложкой. Нужен клип — замените в ссылке music на www\n"
+        t += ("💿 Обложка и альбом от трека, звук из клипа: сам трек здесь недоступен\n" if i.get("clip_sound") else
+              "💿 Вместо клипа нашёл трек с обложкой. Нужен клип — замените в ссылке music на www\n")
     if i.get("chapters"):
         t += f"📑 Глав: {len(i['chapters'])}\n"
     if r.mode == "audio":
