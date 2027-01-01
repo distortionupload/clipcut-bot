@@ -1,0 +1,115 @@
+"""Очередь при отказе YouTube: python test_waiting.py (без сети и Telegram)."""
+import asyncio, datetime, os, tempfile, time
+os.environ.update(BOT_TOKEN="1:test", WORK_DIR=tempfile.mkdtemp(), TG_API_SERVER="")
+import main as b
+from aiogram.types import Chat, Message, User
+
+log, calls = [], []
+BLOCK = b.dl.yt_dlp.utils.DownloadError("Sign in to confirm you’re not a bot")
+def msg(text="x"):
+    return Message(message_id=5, date=datetime.datetime.now(), chat=Chat(id=7, type="private"),
+                   from_user=User(id=7, is_bot=False, first_name="t"), text=text)
+class FakeBot:
+    id = 1
+    async def send_message(self, *a, **k): log.append(a[1]); return msg().as_(self)
+    async def delete_message(self, *a): log.append("del")
+    async def __call__(self, method, *a, **k):
+        log.append(getattr(method, "text", None) or type(method).__name__); return msg().as_(self)
+b.bot = FakeBot()
+async def edit(m, text, kb=None): log.append(text)
+async def sent(*a, **k): log.append("FILE")
+b.safe_edit, b.send_file = edit, sent
+info = {"title": "T", "url": "https://youtu.be/a", "heights": [], "sizes": {}, "duration": 60}
+b.make_caption = lambda *a: ""
+def job(**k): return b.Job(b.new_id(), 7, 7, info, "audio", None, [None], **k)
+
+async def due():
+    for w in b.WAITING.values(): w["at"] = 0
+    b.save_waiting(); b.WAITING.clear(); b.load_waiting()  # как после перезапуска
+    w = b.WAITING.pop(next(iter(b.WAITING))); await b.retry_one(w)
+
+async def mini_app(bad):
+    """Настоящий HTTP-запрос к Mini App с подписанными initData."""
+    import hashlib, hmac, json, urllib.parse, aiohttp, web
+    data = {"auth_date": str(int(time.time())), "user": json.dumps({"id": 7, "first_name": "t"})}
+    key = hmac.new(b"WebAppData", b"1:test", hashlib.sha256).digest()
+    data["hash"] = hmac.new(key, "\n".join(f"{k}={data[k]}" for k in sorted(data)).encode(), hashlib.sha256).hexdigest()
+    took = []
+    run = await web.start(b.bot, "1:test", "127.0.0.1", 8099, b.allowed, lambda *a, **k: took.append(a), {}, "/tmp", b.put_off_web)
+    async with aiohttp.ClientSession() as s:
+        async def post(path):
+            async with s.post("http://127.0.0.1:8099" + path, json={"initData": urllib.parse.urlencode(data), "url": "https://youtu.be/b"}) as r:
+                return r.status, await r.json()
+        bad.add("https://youtu.be/b")
+        st, j = await post("/api/info"); assert st == 422 and "в чат" in j["error"] and len(b.WAITING) == 1, (st, j)
+        bad.clear(); await due(); assert log[-1] == "CARD"
+        st, j = await post("/api/download"); assert st == 200 and took, (st, j)
+    await run.cleanup()
+
+
+async def main():
+    fail = [3]
+    def download(url, tmp, *a, **k):
+        calls.append(1)
+        if fail[0]: fail[0] -= 1; raise BLOCK
+        os.makedirs(tmp); p = os.path.join(tmp, "f"); open(p, "w").close(); return p
+    b.dl.download = download
+    await b.run_job(job())
+    for n, mins in ((1, 10), (2, 20), (3, 30)):
+        w = next(iter(b.WAITING.values()))
+        assert w["attempt"] == n and abs(w["at"] - time.time() - mins * 60) < 5, w
+        await due()
+    assert "FILE" in log and "❌ Ошибка" not in str(log) and not b.WAITING and len(calls) == 4      # успех с последней попытки
+    fail[0] = 9; await b.run_job(job())
+    for _ in range(3): await due()
+    assert not b.WAITING and "❌ Ошибка" in log[-1]                    # после трёх повторов — ошибка
+    # часть отрезков уже ушла — повторяем только остаток
+    seq = [None, BLOCK]
+    def second(url, tmp, *a, **k):
+        if (x := seq.pop(0)): raise x
+        os.makedirs(tmp); p = os.path.join(tmp, "f"); open(p, "w").close(); return p
+    b.dl.download = second
+    j = job(); j.sections = [(0, 5, ""), (9, 12, "")]; await b.run_job(j)
+    assert next(iter(b.WAITING.values()))["job"]["sections"] == [(9, 12, "")]
+    b.WAITING.clear()
+    # другая ошибка не откладывается
+    def other(*a, **k): raise b.dl.yt_dlp.utils.DownloadError("Private video")
+    b.dl.download = other; await b.run_job(job()); assert not b.WAITING and "приватное" in log[-1]
+    # отказ при получении сведений: та же ссылка повторяется и приходит карточка
+    res = [BLOCK, None]
+    def get_info(url):
+        calls.append(url)
+        if (x := res.pop(0)): raise x
+        return dict(info)
+    b.dl.get_info = get_info; b.card_text = lambda r: "CARD"; b.card_kb = lambda r: None
+    await b.on_text(msg("https://youtu.be/a").as_(b.bot)); assert len(b.WAITING) == 1
+    await due(); assert not b.WAITING and log[-1] == "CARD" and calls[-1] == "https://youtu.be/a", log[-3:]
+    # несколько ссылок: одна не открылась — список приходит сразу, её повторяем отдельно
+    bad = {"https://youtu.be/b", "https://youtu.be/c"}
+    def many(url, ttl=0):
+        calls.append(url)
+        if url in bad: raise BLOCK
+        return dict(info)
+    b.dl.get_info = many
+    await b.on_text(msg("https://youtu.be/a\nhttps://youtu.be/b 0:05-0:20").as_(b.bot))
+    assert len(b.WAITING) == 1 and "повторю позже" in log[-1] and "❌" not in log[-1], log[-2:]
+    assert next(iter(b.WAITING.values()))["message"]["text"] == "https://youtu.be/b 0:05-0:20"
+    b.WAITING.clear()
+    # не открылась ни одна: повтор всех вместе, потом одна открылась, у второй попытка 2
+    await b.on_text(msg("https://youtu.be/b\nhttps://youtu.be/c").as_(b.bot))
+    assert len(b.WAITING) == 1 and "Ссылок: 2" in log[-1]
+    bad.discard("https://youtu.be/b"); await due()
+    w = next(iter(b.WAITING.values())); assert w["attempt"] == 2 and w["message"]["text"].strip() == "https://youtu.be/c"
+    bad.clear(); await due(); assert not b.WAITING and log[-1] == "CARD"
+    # Mini App: повторное нажатие не добавляет вторую запись, карточка приходит в чат
+    u = {"id": 7, "first_name": "t"}
+    assert await b.put_off_web(u, "https://youtu.be/b", BLOCK) and await b.put_off_web(u, "https://youtu.be/b", BLOCK)
+    assert len(b.WAITING) == 1; await due(); assert not b.WAITING and log[-1] == "CARD"
+    assert not await b.put_off_web(u, "https://youtu.be/b", ValueError("x"))
+    await mini_app(bad)
+    # /cancel и лимит
+    b.WAITING.update({str(i): {"user_id": 7} for i in range(b.MAX_WAITING)})
+    assert not await b.put_off(BLOCK, msg(), 7, 0, "t", {})
+    await b.cmd_cancel(msg("/cancel").as_(b.bot)); assert not b.WAITING and "10" in log[-1]
+    print("ok")
+asyncio.run(main())

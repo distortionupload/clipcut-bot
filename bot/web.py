@@ -45,7 +45,13 @@ def validate_init_data(init_data: str, token: str, max_age: int = 86400) -> dict
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{8,40}")
 
 
-async def start(bot, token, host, port, allowed, enqueue, cfg: dict, share_dir: str):
+async def start(bot, token, host, port, allowed, enqueue, cfg: dict, share_dir: str, put_off):
+    async def info_error(user: dict, url: str, e: Exception) -> web.Response:
+        text = short_error(e)
+        if await put_off(user, url, e):
+            text = "🕒 YouTube пока не пускает бота. Попробую ещё несколько раз в течение часа и пришлю карточку видео в чат."
+        return web.json_response({"error": text}, status=422)
+
     async def serve_file(req: web.Request):
         t = req.match_info["token"]
         d = os.path.join(share_dir, t)
@@ -87,7 +93,7 @@ async def start(bot, token, host, port, allowed, enqueue, cfg: dict, share_dir: 
         try:
             info = await asyncio.to_thread(dl.get_info, url)
         except Exception as e:  # noqa: BLE001
-            return web.json_response({"error": short_error(e)}, status=422)
+            return await info_error(user, url, e)
         return web.json_response(info | cfg | {"no_ads": sponsor.enabled(int(user["id"]))})
 
     async def api_download(req: web.Request):
@@ -96,9 +102,9 @@ async def start(bot, token, host, port, allowed, enqueue, cfg: dict, share_dir: 
         if not url:
             return web.json_response({"error": "Нужна ссылка"}, status=400)
         try:
-            info = await asyncio.to_thread(dl.get_info, url)
+            info = await asyncio.to_thread(dl.get_info, url, 86400)  # выбор уже сделан: свежесть не важна, а отказ его потеряет
         except Exception as e:  # noqa: BLE001
-            return web.json_response({"error": short_error(e)}, status=422)
+            return await info_error(user, url, e)
         mode = "audio" if body.get("mode") == "audio" else "video"
         height = body.get("height")
         height = int(height) if height and str(height).isdigit() else None

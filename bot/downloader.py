@@ -355,7 +355,7 @@ def pick_height(summary: dict, mode: str, seconds: float | None, limit: float, c
 
 def download(url: str, out_dir: str, mode: str, height: int | None,
              section: tuple[float, float] | None, name: str,
-             progress: dict, cancel: threading.Event, route: str | None = None) -> str:
+             progress: dict, cancel: threading.Event, route: str | None = None, fast: bool = False) -> str:
     last_err: Exception | None = None
     for r in _expand(routes_for(url, route)):
         try:
@@ -363,7 +363,7 @@ def download(url: str, out_dir: str, mode: str, height: int | None,
         except _SkipRoute:
             continue
         try:
-            return _download(url, out_dir, mode, height, section, name, progress, cancel, r)
+            return _download(url, out_dir, mode, height, section, name, progress, cancel, r, fast)
         except yt_dlp.utils.DownloadError as e:
             if cancel.is_set():
                 raise Cancelled() from e
@@ -393,7 +393,7 @@ def kill_ffmpeg(out_dir: str) -> None:
 
 def _download(url: str, out_dir: str, mode: str, height: int | None,
               section: tuple[float, float] | None, name: str,
-              progress: dict, cancel: threading.Event, route: str) -> str:
+              progress: dict, cancel: threading.Event, route: str, fast: bool = False) -> str:
     os.makedirs(out_dir, exist_ok=True)
     opts = _base_opts(url, route)
     fname = safe_name(name).replace("%", "%%")
@@ -438,7 +438,7 @@ def _download(url: str, out_dir: str, mode: str, height: int | None,
     if section:
         start, end = section
         opts["download_ranges"] = download_range_func(None, [(start, end)])
-        precise = (end - start) <= PRECISE_CUT_MAX
+        precise = not fast and (end - start) <= PRECISE_CUT_MAX
         # без force_keyframes yt-dlp режет через ffmpeg -c copy (быстро, мало памяти)
         opts["force_keyframes_at_cuts"] = precise
         if precise and mode != "audio":
@@ -482,6 +482,29 @@ def _download(url: str, out_dir: str, mode: str, height: int | None,
     if not files:
         raise RuntimeError("Файл не скачался")
     return max(files, key=os.path.getsize)
+
+
+def glue(paths: list[str]) -> str:
+    """Склеивает отрезки одного видео без перекодирования. Результат — на месте первого файла."""
+    first = paths[0]
+    base, ext = os.path.splitext(first)
+    lst, tmp = base + ".ffconcat", base + ".glued" + ext
+    with open(lst, "w", encoding="utf-8") as f:
+        f.write("ffconcat version 1.0\n")
+        for p in paths:
+            f.write("file '" + os.path.abspath(p).replace("'", "'\\''") + "'\n")
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+           "-map", "0:v?", "-map", "0:a?", "-c", "copy"]
+    if ext.lower() in (".mp4", ".m4a", ".mov"):
+        cmd += ["-movflags", "+faststart"]
+    r = subprocess.run(cmd + [tmp], capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg: " + (r.stderr or "").strip()[-300:])
+    want, got = sum(_duration(p) or 0 for p in paths), _duration(tmp) or 0
+    if abs(got - want) > 2 * len(paths):
+        raise RuntimeError(f"неожиданная длительность после склейки: {got:.0f} вместо {want:.0f} с")
+    os.replace(tmp, first)
+    return first
 
 
 def split_file(path: str, limit: int, out_dir: str) -> list[str]:

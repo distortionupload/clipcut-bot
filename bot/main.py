@@ -20,14 +20,14 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (BotCommand, CallbackQuery, FSInputFile, InlineKeyboardButton,
-                           InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo)
+from aiogram.types import (BotCommand, CallbackQuery, Chat, FSInputFile, InlineKeyboardButton,
+                           InlineKeyboardMarkup, MenuButtonWebApp, Message, User, WebAppInfo)
 from urllib.parse import quote
 
 import downloader as dl
 import sponsor
 import translate
-from utils import (find_url, find_urls, fmt_size, fmt_time, parse_range, short_error, youtube_start)
+from utils import (find_url, find_urls, fmt_size, fmt_time, parse_ranges, short_error, youtube_start)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("ytcut")
@@ -41,6 +41,9 @@ API_SERVER = os.getenv("TG_API_SERVER", "")  # локальный telegram-bot-a
 WORK_DIR = os.getenv("WORK_DIR", "/tmp/ytcut")
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "1"))
 MAX_QUEUE_PER_USER = int(os.getenv("MAX_QUEUE_PER_USER", "5"))
+# YouTube просит подтвердить, что это не бот: через сколько минут пробовать снова (10, 30 и 60 минут от отказа)
+RETRY_WAIT = (10, 20, 30)
+MAX_WAITING = 10  # отложенных видео на человека
 MAX_LINKS = int(os.getenv("MAX_LINKS", "10"))  # ссылок в одном сообщении
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 LIMIT_MB = 2000 if API_SERVER else 50
@@ -92,6 +95,8 @@ class Job:
     sections: list  # [(start, end, label)] или [None] = целиком
     no_ads: bool = False  # вырезать рекламу по SponsorBlock
     translated: str = ""  # русская озвучка поверх оригинала: usual | live (живые голоса)
+    glue: bool = False  # склеить отрезки в один файл
+    attempt: int = 0  # сколько раз уже откладывали
     cancel: threading.Event = field(default_factory=threading.Event)
 
 
@@ -99,6 +104,8 @@ REQS: dict[str, Req] = {}
 JOBS: dict[str, Job] = {}
 AWAIT_RANGE: dict[int, str] = {}  # user_id -> req_id
 BATCHES: dict[str, dict] = {}  # несколько ссылок в одном сообщении
+WAITING: dict[str, dict] = {}  # отложенные из-за проверки YouTube, копия в WAITING_FILE
+WAITING_FILE = os.path.join(WORK_DIR, "waiting.json")
 SPLITTING: set[str] = set()  # токены файлов, которые сейчас режутся
 
 
@@ -129,7 +136,7 @@ def progress_text(job: Job, prog: dict, label: str, idx: int, n: int) -> str:
     if label:
         head += f"\n✂️ {esc(label)}"
     if n > 1:
-        head += f"\n📦 Файл {idx + 1} из {n}"
+        head += f"\n📦 {'Отрезок' if job.glue else 'Файл'} {idx + 1} из {n}"
     ph = prog.get("phase")
     now = time.time()
     if ph == "download":
@@ -434,18 +441,105 @@ async def stop_on_cancel(job: Job, folder: str):
             await asyncio.to_thread(dl.kill_ffmpeg, folder)
 
 
+def save_waiting():
+    tmp = WAITING_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(WAITING, f, ensure_ascii=False)
+    os.replace(tmp, WAITING_FILE)
+
+
+def load_waiting():
+    try:
+        with open(WAITING_FILE, encoding="utf-8") as f:
+            WAITING.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    except ValueError:
+        log.exception("waiting.json")
+
+
+async def put_off(e: BaseException, status: Message, user_id: int, attempt: int, title: str, what: dict) -> bool:
+    """YouTube не пускает: отложить и попробовать позже. False — откладывать нечего или попытки кончились."""
+    if (not dl.is_bot_block(e) or attempt >= len(RETRY_WAIT)
+            or sum(w["user_id"] == user_id for w in WAITING.values()) >= MAX_WAITING):
+        return False
+    wid = new_id()
+    WAITING[wid] = {"user_id": user_id, "chat_id": status.chat.id, "msg_id": status.message_id,
+                    "at": time.time() + RETRY_WAIT[attempt] * 60, "attempt": attempt + 1, **what}
+    save_waiting()
+    site = "YouTube" if "not a bot" in str(e) or "youtube" in str(e).lower() else "Сайт"
+    log.info("put off %s: try %s in %s min", wid, attempt + 1, RETRY_WAIT[attempt])
+    await safe_edit(status, f"<b>{esc(title[:80])}</b>\n\n🕒 {site} пока не пускает бота. Попробую снова через "
+                            f"{RETRY_WAIT[attempt]} минут, ничего нажимать не нужно.\n"
+                            f"Попытка {attempt + 1} из {len(RETRY_WAIT)}.", cancel_kb(wid))
+    return True
+
+
+def dump_msg(m: Message) -> dict:
+    """Сообщение со ссылкой для WAITING: при повторе оно обрабатывается заново."""
+    return {"message": m.model_dump(mode="json", exclude_none=True, include={
+        "message_id", "date", "chat", "from_user", "text", "entities"})}
+
+
+async def put_off_web(user: dict, url: str, e: BaseException) -> bool:
+    """Отказ в Mini App: карточка видео придёт в чат, когда YouTube пустит."""
+    uid = int(user["id"])
+    if not dl.is_bot_block(e):
+        return False
+    if any(w["user_id"] == uid and w.get("message", {}).get("text") == url for w in WAITING.values()):
+        return True  # повторное нажатие
+    m = Message(message_id=0, date=int(time.time()), chat=Chat(id=uid, type="private"), text=url,
+                from_user=User(id=uid, is_bot=False, first_name=user.get("first_name") or "-"))
+    try:
+        status = await bot.send_message(uid, "🕒", disable_web_page_preview=True)
+    except (TelegramBadRequest, TelegramForbiddenError):  # чат с ботом не открыт
+        return False
+    if await put_off(e, status, uid, 0, url, dump_msg(m)):
+        return True
+    await status.delete()
+    return False
+
+
+async def retry_one(w: dict):
+    try:
+        await bot.delete_message(w["chat_id"], w["msg_id"])
+    except (TelegramBadRequest, TelegramForbiddenError):
+        pass
+    if "job" in w:
+        job = Job(new_id(), w["user_id"], w["chat_id"], attempt=w["attempt"], **w["job"])
+        JOBS[job.id] = job
+        await run_job(job)
+    else:
+        await on_text(Message.model_validate(w["message"]).as_(bot), attempt=w["attempt"])
+
+
+async def retry_loop():
+    while True:
+        try:
+            for wid in [k for k, w in WAITING.items() if w["at"] <= time.time()]:
+                w = WAITING.pop(wid)
+                save_waiting()
+                asyncio.create_task(retry_one(w))
+        except Exception:  # noqa: BLE001
+            log.exception("retry")
+        await asyncio.sleep(15)
+
+
 async def run_job(job: Job):
     title = job.info["title"]
     try:
         status = await bot.send_message(
             job.chat_id,
             f"<b>{esc(title[:80])}</b>\n\n⏳ В очереди…" if SEM.locked() else f"<b>{esc(title[:80])}</b>\n\n⬇️ Начинаю…",
-            reply_markup=cancel_kb(job.id), disable_web_page_preview=True)
+            reply_markup=cancel_kb(job.id), disable_web_page_preview=True,
+            disable_notification=job.attempt > 0)
     except (TelegramBadRequest, TelegramForbiddenError) as e:
         log.warning("cannot message %s: %s", job.chat_id, e)
         JOBS.pop(job.id, None)
         return
     n = len(job.sections)
+    total = sum(s[1] - s[0] for s in job.sections) if job.glue else None
+    parts, glued_notes = [], []
     sent = 0
     performer = job.info.get("uploader") or None
     voice, voice_dir = None, os.path.join(WORK_DIR, f"{job.id}_ru")
@@ -464,9 +558,11 @@ async def run_job(job: Job):
                     rng = (start, end)
                 else:
                     label, name, rng = "", title, None
+                if job.glue:
+                    name = title
                 height = job.height
                 if job.mode == "video" and height is None:  # авто: лучшее, что влезет в лимит
-                    height = dl.pick_height(job.info, "video", (rng[1] - rng[0]) if rng else None, LIMIT)
+                    height = dl.pick_height(job.info, "video", total or ((rng[1] - rng[0]) if rng else None), LIMIT)
                 try:
                     est = dl.estimate(job.info, job.mode, height, (rng[1] - rng[0]) if rng else None)
                 except Exception:  # noqa: BLE001
@@ -477,12 +573,23 @@ async def run_job(job: Job):
                 try:
                     path = await asyncio.to_thread(dl.download, job.info["url"], tmp, job.mode,
                                                    height, rng, name, prog, job.cancel,
-                                                   job.info.get("route"))
+                                                   job.info.get("route"),
+                                                   # склейке нужны одинаково нарезанные куски
+                                                   fast=bool(total and total > dl.PRECISE_CUT_MAX))
                     notes = [await add_voice(job, voice, path, rng, prog)] if voice else []
                     if job.no_ads and not job.cancel.is_set():
                         notes.append(await remove_ads(job, path, rng, prog))
                     if job.cancel.is_set():
                         raise dl.Cancelled()
+                    if job.glue:
+                        parts.append(path)
+                        glued_notes += notes
+                        if i < n - 1:
+                            continue
+                        path = await asyncio.to_thread(dl.glue, parts)
+                        notes = dict.fromkeys(glued_notes)
+                        label = " + ".join(f"{fmt_time(a)}–{fmt_time(b)}" for a, b, _ in job.sections)
+                        rng = None
                     cap = make_caption(job.info, label, rng, "\n".join(notes))
                     prog.update(phase="upload", t_up=time.time(), size=os.path.getsize(path))
                     if os.path.getsize(path) > LIMIT:
@@ -498,7 +605,8 @@ async def run_job(job: Job):
                 finally:
                     ticker.cancel()
                     stopper.cancel()
-                    shutil.rmtree(tmp, ignore_errors=True)
+                    if not job.glue:
+                        shutil.rmtree(tmp, ignore_errors=True)
         try:
             await status.delete()
         except TelegramBadRequest:
@@ -506,7 +614,10 @@ async def run_job(job: Job):
     except Exception as e:  # noqa: BLE001
         if job.cancel.is_set() or isinstance(e, dl.Cancelled):
             await safe_edit(status, f"❌ Отменено. Отправлено файлов: {sent}")
-        else:
+        elif not await put_off(e, status, job.user_id, job.attempt, title, {"job": {
+                "info": job.info, "mode": job.mode, "height": job.height, "glue": job.glue,
+                "sections": job.sections if job.glue else job.sections[sent:],  # отправленное не повторяем
+                "no_ads": job.no_ads, "translated": job.translated}}):
             log.exception("job %s failed", job.id)
             await safe_edit(status, f"<b>{esc(title[:80])}</b>\n\n❌ Ошибка: {esc(short_error(e))}")
     finally:
@@ -515,19 +626,22 @@ async def run_job(job: Job):
             await asyncio.wait([voice])
             voice.exception()  # уже показана в подписи
             shutil.rmtree(voice_dir, ignore_errors=True)
+        for p in parts:
+            shutil.rmtree(os.path.dirname(p), ignore_errors=True)
+        shutil.rmtree(os.path.join(WORK_DIR, f"{job.id}_{len(parts)}"), ignore_errors=True)  # недокачанный
         JOBS.pop(job.id, None)
 
 
 def enqueue(user_id: int, chat_id: int, info: dict, mode: str, height: int | None, sections: list,
-            qlimit: int | None = None, translated: str = "") -> str | None:
+            qlimit: int | None = None, translated: str = "", glue: bool = False) -> str | None:
     """Возвращает текст ошибки или None при успехе. Вырезать ли рекламу — выбор пользователя."""
     if info.get("is_live"):
         return "Прямые трансляции не поддерживаются."
     qlimit = qlimit or MAX_QUEUE_PER_USER
     if user_jobs(user_id) >= qlimit:
         return f"У вас уже {qlimit} задач в очереди — дождитесь завершения."
-    for sec in sections or [None]:
-        secs = (sec[1] - sec[0]) if sec else None
+    lengths = [(s[1] - s[0]) if s else None for s in sections or [None]]
+    for secs in [sum(lengths)] if glue else lengths:
         h = height
         if mode == "video" and h is None:
             h = dl.pick_height(info, "video", secs, LIMIT)
@@ -539,7 +653,7 @@ def enqueue(user_id: int, chat_id: int, info: dict, mode: str, height: int | Non
         return "На сервере закончилось место — попробуйте позже."
     job = Job(new_id(), user_id, chat_id, info, mode, height, sections or [None],
               no_ads=bool(info.get("is_youtube")) and sponsor.enabled(user_id),
-              translated=translated if info.get("can_translate") else "")
+              translated=translated if info.get("can_translate") else "", glue=glue)
     if job.translated == "live" and not info.get("can_live"):
         job.translated = "usual"
     JOBS[job.id] = job
@@ -690,7 +804,8 @@ HELP = (
     "Пришлите ссылку на видео — YouTube, VK, RuTube, TikTok, Instagram, X и ещё ~1800 сайтов.\n\n"
     "• <b>Целиком</b> — видео в выбранном качестве или MP3.\n"
     "• <b>Отрезок</b> — пришлите время: <code>1:20-2:45</code>, <code>1:02:03-1:05:00</code>, "
-    "<code>90-150</code> или <code>5:00-</code> (до конца).\n"
+    "<code>90-150</code> или <code>5:00-</code> (до конца). "
+    "Несколько через запятую склею в один файл.\n"
     "• <b>Главы</b> — для YouTube-видео с таймкодами можно скачать отдельные главы.\n"
     "• <b>Вырезать рекламу</b> — для YouTube: убирает вшитую в ролик рекламу по разметке SponsorBlock. "
     "Выбор запоминается для всех следующих загрузок.\n"
@@ -726,18 +841,22 @@ async def cmd_cancel(m: Message):
         if j.user_id == m.from_user.id:
             j.cancel.set()
             n += 1
+    for wid in [k for k, w in WAITING.items() if w["user_id"] == m.from_user.id]:
+        WAITING.pop(wid)
+        n += 1
+    save_waiting()
     await m.answer(f"Отменено задач: {n}" if n else "Нечего отменять.")
 
 
 @router.message(F.text)
-async def on_text(m: Message):
+async def on_text(m: Message, attempt: int = 0):
     uid = m.from_user.id
     if not allowed(uid):
         return await m.answer(f"⛔ Доступ закрыт. Ваш ID: <code>{uid}</code>")
     links = find_urls(m.text, [e.url for e in (m.entities or []) if e.type == "text_link" and e.url])
     if len(links) > 1:
         AWAIT_RANGE.pop(uid, None)
-        return await handle_many(m, links[:MAX_LINKS], len(links))
+        return await handle_many(m, links[:MAX_LINKS], len(links), attempt)
     url = links[0][0] if links else None
     if not url:
         rid = AWAIT_RANGE.get(uid)
@@ -747,17 +866,19 @@ async def on_text(m: Message):
 
     AWAIT_RANGE.pop(uid, None)
     rest = m.text.replace(url, " ").strip()
-    wait = await m.answer("🔍 Получаю информацию о видео…")
+    wait = await m.answer("🔍 Получаю информацию о видео…", disable_notification=attempt > 0)
     try:
         info = await asyncio.to_thread(dl.get_info, url)
     except Exception as e:  # noqa: BLE001
         log.info("info failed for %s: %s", url, e)
-        return await safe_edit(wait, f"❌ {esc(short_error(e))}")
+        if not await put_off(e, wait, uid, attempt, url, dump_msg(m)):
+            await safe_edit(wait, f"❌ {esc(short_error(e))}")
+        return
 
     r = Req(new_id(), uid, info)
     store_req(r)
 
-    if rest and parse_range(rest):
+    if rest and parse_ranges(rest):
         await wait.delete()
         return await handle_range(m, r, rest)
 
@@ -776,23 +897,15 @@ async def on_text(m: Message):
 
 
 async def handle_range(m: Message, r: Req, text: str):
-    rng = parse_range(text)
-    dur = r.info.get("duration")
-    if not rng:
-        return await m.answer("Не понял время. Пример: <code>1:20-2:45</code> или <code>5:00-</code> (до конца).")
-    start, end = rng
-    if end is None:
-        if not dur:
-            return await m.answer("Длительность видео неизвестна — укажите конец отрезка.")
-        end = dur
-    if dur:
-        end = min(end, dur)
-    if start < 0 or end - start < 1:
-        return await m.answer("Конец отрезка должен быть позже начала.")
-    if dur and start >= dur:
-        return await m.answer(f"Видео длится {fmt_time(dur)} — начало за его пределами.")
+    rngs = parse_ranges(text)
+    if not rngs:
+        return await m.answer("Не понял время. Пример: <code>1:20-2:45</code> или <code>5:00-</code> (до конца). "
+                              "Несколько отрезков через запятую склею в один файл.")
+    secs, why = range_sections(r.info, rngs)
+    if why:
+        return await m.answer(f"⚠️ {esc(why[:1].upper() + why[1:])}")
     # height=None — авто: качество подберётся под длину отрезка
-    err = enqueue(r.user_id, m.chat.id, r.info, r.mode, r.height, [(start, end, "")], translated=r.translated)
+    err = enqueue(r.user_id, m.chat.id, r.info, r.mode, r.height, secs, translated=r.translated, glue=len(secs) > 1)
     if err:
         await m.answer(f"⚠️ {err}")
     AWAIT_RANGE[r.user_id] = r.id  # можно прислать ещё отрезки
@@ -816,6 +929,16 @@ def range_section(info: dict, rng: tuple) -> tuple[tuple | None, str | None]:
     return (start, end, ""), None
 
 
+def range_sections(info: dict, rngs: list) -> tuple[list, str | None]:
+    out = []
+    for rng in rngs:
+        sec, why = range_section(info, rng)
+        if why:
+            return [], why if len(rngs) == 1 else f"отрезок с {fmt_time(rng[0])}: {why}"
+        out.append(sec)
+    return out, None
+
+
 def batch_text(b: dict) -> str:
     items = b["items"]
     t = f"🔗 <b>Ссылок: {len(items)}</b>"
@@ -823,6 +946,9 @@ def batch_text(b: dict) -> str:
         t += f" (взял первые {len(items)} из {b['total']})"
     t += "\n\n"
     for n, it in enumerate(items, 1):
+        if it.get("later"):
+            t += f"{n}. 🕒 {esc(it['url'][:70])}\n      <i>повторю позже</i>\n"
+            continue
         if it.get("err"):
             t += f"{n}. ❌ {esc(it['url'][:70])}\n      <i>{esc(it['err'][:150])}</i>\n"
             continue
@@ -860,10 +986,11 @@ def batch_kb(bid: str, b: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def handle_many(m: Message, links: list, total: int):
+async def handle_many(m: Message, links: list, total: int, attempt: int = 0):
     uid = m.from_user.id
-    wait = await m.answer(f"🔍 Ссылок: {len(links)}, получаю информацию…")
+    wait = await m.answer(f"🔍 Ссылок: {len(links)}, получаю информацию…", disable_notification=attempt > 0)
     items = []
+    blocked, block = [], None  # YouTube не пустил: эти ссылки повторим вместе
     for k, (url, tail) in enumerate(links, 1):
         if k > 1:
             await safe_edit(wait, f"🔍 Получаю информацию… {k}/{len(links)}")
@@ -872,18 +999,33 @@ async def handle_many(m: Message, links: list, total: int):
         except Exception as e:  # noqa: BLE001
             log.info("info failed for %s: %s", url, e)
             items.append({"url": url, "err": short_error(e)})
+            if dl.is_bot_block(e):
+                blocked.append((items[-1], f"{url} {tail}"))
+                block = e
             continue
         r = Req(new_id(), uid, info)
         store_req(r)
         it = {"url": url, "info": info, "rid": r.id}
-        rng = parse_range(tail) if tail else None
-        if rng:
-            sec, why = range_section(info, rng)
-            if sec:
-                why = enqueue(uid, m.chat.id, info, "video", None, [sec], qlimit=MAX_QUEUE_PER_USER + MAX_LINKS)
-            it["note"] = (f"✂️ отрезок {fmt_time(sec[0])}–{fmt_time(sec[1])} в очереди" if not why
+        rngs = parse_ranges(tail) if tail else None
+        if rngs:
+            secs, why = range_sections(info, rngs)
+            if secs:
+                why = enqueue(uid, m.chat.id, info, "video", None, secs, qlimit=MAX_QUEUE_PER_USER + MAX_LINKS,
+                              glue=len(secs) > 1)
+            it["note"] = ("✂️ " + " + ".join(f"{fmt_time(a)}–{fmt_time(b)}" for a, b, _ in secs) + " в очереди" if not why
                           else f"⚠️ {esc(why)}")
         items.append(it)
+    if blocked:
+        alone = len(blocked) == len(items)
+        status = wait if alone else await m.answer("🕒", disable_notification=True)
+        again = m.model_copy(update={"text": "\n".join(t for _, t in blocked), "entities": None})
+        if await put_off(block, status, uid, attempt, f"Ссылок: {len(blocked)}", dump_msg(again)):
+            if alone:
+                return
+            for it, _ in blocked:
+                it["later"] = True
+        elif not alone:
+            await status.delete()
     if len(BATCHES) > 300:
         for key in list(BATCHES)[:100]:
             BATCHES.pop(key, None)
@@ -964,6 +1106,11 @@ async def cb_cancel(c: CallbackQuery):
     if job and job.user_id == c.from_user.id:
         job.cancel.set()
         await c.answer("Отменяю…")
+    elif WAITING.get(c.data[2:], {}).get("user_id") == c.from_user.id:
+        WAITING.pop(c.data[2:])
+        save_waiting()
+        await c.answer("Отменено")
+        await safe_edit(c.message, "❌ Отменено")
     else:
         await c.answer("Задача уже завершена.")
 
@@ -1034,7 +1181,8 @@ async def cb_cut(c: CallbackQuery):
         "✂️ Пришлите время отрезка одним сообщением:\n"
         "<code>1:20-2:45</code> · <code>1:02:03-1:05:00</code> · <code>90-150</code> · <code>5:00-</code> (до конца)"
         + (f"\nДлительность видео: {fmt_time(dur)}" if dur else "")
-        + "\n\nМожно прислать несколько раз подряд — каждый отрезок придёт отдельным файлом.")
+        + "\n\nНесколько отрезков через запятую склею в один файл: <code>1:20-2:45, 5:00-6:10</code>. "
+        "Отдельными сообщениями — придут отдельными файлами.")
     await c.answer()
 
 
@@ -1113,16 +1261,20 @@ async def cb_back(c: CallbackQuery):
 
 async def main():
     os.makedirs(WORK_DIR, exist_ok=True)
+    load_waiting()
     for p in os.listdir(WORK_DIR):  # хвосты прошлых запусков
+        if p == os.path.basename(WAITING_FILE):
+            continue
         shutil.rmtree(os.path.join(WORK_DIR, p), ignore_errors=True)
 
     os.makedirs(SHARE_DIR, exist_ok=True)
     asyncio.create_task(share_janitor())
+    asyncio.create_task(retry_loop())
 
     import web
     runner = await web.start(bot, TOKEN, WEB_HOST, WEB_PORT, allowed, enqueue,
                              {"limit": LIMIT, "limit_mb": LIMIT_MB, "max": MAX_DOWNLOAD,
-                              "links": bool(PUBLIC_URL), "auto_max": dl.AUTO_MAX_HEIGHT}, SHARE_DIR)
+                              "links": bool(PUBLIC_URL), "auto_max": dl.AUTO_MAX_HEIGHT}, SHARE_DIR, put_off_web)
 
     await bot.set_my_commands([
         BotCommand(command="start", description="Начать"),

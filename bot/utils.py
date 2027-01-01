@@ -85,6 +85,15 @@ def parse_range(text: str) -> tuple[float, float | None] | None:
     return st, en
 
 
+def parse_ranges(text: str) -> list[tuple[float, float | None]] | None:
+    """'41:27-43:30, 57:42-1:02:26' -> все отрезки по порядку; None, если хоть один не понят."""
+    one = parse_range(text)  # сначала целиком: запятая бывает и дробной — «1:20,5-2:45»
+    if one:
+        return [one]
+    out = [parse_range(p) for p in re.split(r"[,;+\n]+|\s+и\s+", text or "") if p.strip()]
+    return out if out and all(out) else None
+
+
 def fmt_time(sec: float | None) -> str:
     if sec is None:
         return "?"
