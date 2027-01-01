@@ -24,10 +24,11 @@ from aiogram.types import (BotCommand, CallbackQuery, Chat, FSInputFile, InlineK
                            InlineKeyboardMarkup, MenuButtonWebApp, Message, User, WebAppInfo)
 from urllib.parse import quote
 
+import alerts
 import downloader as dl
 import sponsor
 import translate
-from utils import (find_url, find_urls, fmt_size, fmt_time, parse_ranges, short_error, youtube_start)
+from utils import (find_url, find_urls, fmt_size, fmt_time, parse_ranges, plural, short_error, youtube_start)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("ytcut")
@@ -167,9 +168,9 @@ def progress_text(job: Job, prog: dict, label: str, idx: int, n: int) -> str:
                 line += f"\n⏳ Осталось ~{fmt_time(eta)}"
     elif ph == "processing":
         el = now - (prog.get("t_proc") or now)
-        line = f"⚙️ Обрабатываю (ffmpeg)… {fmt_time(el)}"
+        line = f"⚙️ Обрабатываю… {fmt_time(el)}"
         if prog.get("pp") == "FFmpegExtractAudio":
-            line = f"🎵 Конвертирую в mp3… {fmt_time(el)}"
+            line = f"🎵 Сохраняю в MP3… {fmt_time(el)}"
     elif ph == "translate":
         line = f"🗣 Жду перевод от Яндекса… {fmt_time(now - prog['t_tr'])}"
     elif ph == "mix":
@@ -290,10 +291,10 @@ async def remove_ads(job: Job, path: str, rng: tuple | None, prog: dict) -> str:
     """Вырезает рекламу из готового файла. Возвращает строку для подписи; при сбое файл остаётся целым."""
     segs = await asyncio.to_thread(sponsor.segments, job.info)
     if segs is None:
-        return "⚠️ SponsorBlock не ответил — реклама не вырезана"
+        return "⚠️ Не удалось узнать, где реклама, поэтому она осталась"
     ads = sponsor.within(segs, rng)
     if not ads:
-        return "🚫 В SponsorBlock реклама здесь не отмечена"
+        return "🚫 Рекламу здесь никто не отметил, вырезать нечего"
     prog.update(phase="ads")
     try:
         cut = await asyncio.to_thread(sponsor.cut, path, ads, rng)
@@ -302,8 +303,8 @@ async def remove_ads(job: Job, path: str, rng: tuple | None, prog: dict) -> str:
             log.exception("sponsor cut failed: job %s", job.id)
         return "⚠️ Не удалось вырезать рекламу"
     if cut < 1:
-        return "🚫 Весь отрезок отмечен как реклама — оставил как есть"
-    return f"🚫 Вырезана реклама: {fmt_time(cut)} (SponsorBlock)"
+        return "🚫 Весь отрезок отмечен как реклама, оставил как есть"
+    return f"🚫 Вырезал рекламу: {fmt_time(cut)}"
 
 
 async def add_voice(job: Job, voice: asyncio.Task, path: str, rng: tuple | None, prog: dict) -> str:
@@ -318,7 +319,7 @@ async def add_voice(job: Job, voice: asyncio.Task, path: str, rng: tuple | None,
             log.exception("translate failed: job %s", job.id)
         why = "" if "ffmpeg" in str(e) else f" ({esc(short_error(e))})"
         return f"⚠️ Без перевода{why}"
-    kind = "живые голоса" if live else "обычные голоса (живые для ролика недоступны)" if job.translated == "live" else ""
+    kind = "живой голос" if live else "обычный голос (живой для этого ролика недоступен)" if job.translated == "live" else ""
     return "🗣 Русская озвучка: Яндекс" + (f", {kind}" if kind else "")
 
 
@@ -355,7 +356,7 @@ async def offer_big(chat_id: int, user_id: int, mode: str, path: str, caption: s
         rows.append([InlineKeyboardButton(text=f"🔗 Скачать файл ({fmt_size(size)})", url=f"{PUBLIC_URL}/f/{token}")])
     parts = max(2, math.ceil(size / (LIMIT * 0.85)))
     rows.append([InlineKeyboardButton(text=f"✂️ Прислать сюда частями (~{parts} шт.)", callback_data=f"sp:{token}")])
-    text = f"{caption}\n\n📦 Файл {fmt_size(size)} — больше лимита Telegram для ботов ({LIMIT_MB} МБ)."
+    text = f"{caption}\n\n📦 Файл {fmt_size(size)}: Telegram не даёт ботам отправлять больше {fmt_size(LIMIT_MB * 1024 * 1024)}."
     if PUBLIC_URL:
         text += f"\nСкачайте по ссылке (действует {LINK_TTL_H:g} ч) или получите частями."
     await bot.send_message(chat_id, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
@@ -396,7 +397,7 @@ async def run_split(token: str, meta: dict, path: str):
             pass
     except Exception as e:  # noqa: BLE001
         if job.cancel.is_set():
-            text = f"❌ Отменено. Отправлено частей: {sent}"
+            text = f"❌ Отменено. Успел отправить: {plural(sent, 'часть', 'части', 'частей')}"
         else:
             log.exception("split %s failed", token)
             text = f"❌ Не удалось отправить частями: {esc(short_error(e))}"
@@ -460,6 +461,9 @@ def load_waiting():
 
 async def put_off(e: BaseException, status: Message, user_id: int, attempt: int, title: str, what: dict) -> bool:
     """YouTube не пускает: отложить и попробовать позже. False — откладывать нечего или попытки кончились."""
+    if "not a bot" in str(e):
+        alerts.alert("yt", "⚠️ ClipCut: YouTube просит подтвердить «не бот» через все выходы. Видео ставлю в очередь и пробую "
+                           "ещё три раза за час. Снова напишу, когда заработает или через 6 часов.")
     if (not dl.is_bot_block(e) or attempt >= len(RETRY_WAIT)
             or sum(w["user_id"] == user_id for w in WAITING.values()) >= MAX_WAITING):
         return False
@@ -602,6 +606,8 @@ async def run_job(job: Job):
                         except TelegramEntityTooLarge:
                             await offer_big(job.chat_id, job.user_id, job.mode, path, cap, performer)
                     sent += 1
+                    if job.info.get("is_youtube"):
+                        alerts.clear("yt", "✅ ClipCut: YouTube снова отдаёт видео.")
                 finally:
                     ticker.cancel()
                     stopper.cancel()
@@ -613,13 +619,13 @@ async def run_job(job: Job):
             await safe_edit(status, "✅ Готово")
     except Exception as e:  # noqa: BLE001
         if job.cancel.is_set() or isinstance(e, dl.Cancelled):
-            await safe_edit(status, f"❌ Отменено. Отправлено файлов: {sent}")
+            await safe_edit(status, f"❌ Отменено" + (f". Успел отправить: {plural(sent, 'файл', 'файла', 'файлов')}" if sent else ""))
         elif not await put_off(e, status, job.user_id, job.attempt, title, {"job": {
                 "info": job.info, "mode": job.mode, "height": job.height, "glue": job.glue,
                 "sections": job.sections if job.glue else job.sections[sent:],  # отправленное не повторяем
                 "no_ads": job.no_ads, "translated": job.translated}}):
             log.exception("job %s failed", job.id)
-            await safe_edit(status, f"<b>{esc(title[:80])}</b>\n\n❌ Ошибка: {esc(short_error(e))}")
+            await safe_edit(status, f"<b>{esc(title[:80])}</b>\n\n❌ {esc(short_error(e))}")
     finally:
         if voice:
             job.cancel.set()  # скачивание могло сорваться раньше, чем готова озвучка
@@ -639,7 +645,7 @@ def enqueue(user_id: int, chat_id: int, info: dict, mode: str, height: int | Non
         return "Прямые трансляции не поддерживаются."
     qlimit = qlimit or MAX_QUEUE_PER_USER
     if user_jobs(user_id) >= qlimit:
-        return f"У вас уже {qlimit} задач в очереди — дождитесь завершения."
+        return f"У вас в очереди уже {plural(qlimit, 'видео', 'видео', 'видео')}. Дождитесь, пока я их скачаю."
     lengths = [(s[1] - s[0]) if s else None for s in sections or [None]]
     for secs in [sum(lengths)] if glue else lengths:
         h = height
@@ -650,7 +656,7 @@ def enqueue(user_id: int, chat_id: int, info: dict, mode: str, height: int | Non
             return (f"Слишком большой файл (~{fmt_size(est)}), максимум {fmt_size(MAX_DOWNLOAD)}. "
                     "Выберите качество ниже, аудио или отрезок короче.")
     if shutil.disk_usage(WORK_DIR).free < MIN_FREE_DISK // 2:
-        return "На сервере закончилось место — попробуйте позже."
+        return "На сервере закончилось место. Попробуйте позже."
     job = Job(new_id(), user_id, chat_id, info, mode, height, sections or [None],
               no_ads=bool(info.get("is_youtube")) and sponsor.enabled(user_id),
               translated=translated if info.get("can_translate") else "", glue=glue)
@@ -666,10 +672,10 @@ def enqueue(user_id: int, chat_id: int, info: dict, mode: str, height: int | Non
 def ads_text(info: dict) -> str:
     segs = info.get("ads")
     if segs is None:
-        return "Вырежу рекламу, если она отмечена в SponsorBlock"
+        return "Вырежу рекламу, если зрители её отметили"
     if not segs:
-        return "Реклама в этом ролике не отмечена в SponsorBlock"
-    return f"Вырежу рекламу: {fmt_time(sum(b - a for a, b in segs))}, вставок: {len(segs)} (SponsorBlock)"
+        return "Рекламу в этом ролике никто не отметил"
+    return f"Вырежу рекламу: {fmt_time(sum(b - a for a, b in segs))}, {plural(len(segs), 'вставка', 'вставки', 'вставок')}"
 
 
 def card_text(r: Req) -> str:
@@ -683,8 +689,8 @@ def card_text(r: Req) -> str:
     if meta:
         t += " · ".join(meta) + "\n"
     if i.get("was_clip"):
-        t += ("💿 Обложка и альбом от трека, звук из клипа: сам трек здесь недоступен\n" if i.get("clip_sound") else
-              "💿 Вместо клипа нашёл трек с обложкой. Нужен клип — замените в ссылке music на www\n")
+        t += ("💿 Звук из клипа, обложка от трека: сам трек скачать не удалось\n" if i.get("clip_sound") else
+              "💿 Нашёл трек вместо клипа. Нужен клип? Замените в ссылке music на www\n")
     if i.get("chapters"):
         t += f"📑 Глав: {len(i['chapters'])}\n"
     if r.mode == "audio":
@@ -698,12 +704,12 @@ def card_text(r: Req) -> str:
     t += f"\nФормат: {q}" + (f" · ~{fmt_size(est)} целиком" if est else "")
     if est and est > LIMIT:
         t += f"\n📦 Больше {LIMIT_MB} МБ придёт ссылкой" + (" или частями" if PUBLIC_URL else " частями")
-    if i.get("is_youtube") and sponsor.enabled(r.user_id):
+    if i.get("is_youtube") and not i.get("is_track") and sponsor.enabled(r.user_id):
         t += "\n🚫 " + ads_text(i)
     if r.translated:
-        t += "\n🗣 Наложу русскую озвучку" + (" живыми голосами" if r.translated == "live" else "")
-        t += ", оригинал приглушу. Подготовка может занять несколько минут"
-    t += "\n\n<i>Можно сразу прислать время отрезка, например</i> <code>1:20-2:45</code>"
+        t += "\n🗣 Добавлю русскую озвучку" + (" живым голосом" if r.translated == "live" else "")
+        t += ". Это может занять несколько минут"
+    t += "\n\n<i>Нужен только кусок? Пришлите время, например</i> <code>1:20-2:45</code>"
     return t
 
 
@@ -726,16 +732,17 @@ def card_kb(r: Req) -> InlineKeyboardMarkup:
         if row:
             rows.append(row)
     rows.append([
-        InlineKeyboardButton(text="⬇️ Целиком", callback_data=f"full:{r.id}"),
-        InlineKeyboardButton(text="✂️ Отрезок", callback_data=f"cut:{r.id}"),
+        InlineKeyboardButton(text="⬇️ Скачать целиком", callback_data=f"full:{r.id}"),
+        InlineKeyboardButton(text="✂️ Вырезать кусок", callback_data=f"cut:{r.id}"),
     ])
     if r.info.get("chapters"):
         rows.append([InlineKeyboardButton(text=f"📑 Главы ({len(r.info['chapters'])})", callback_data=f"ch:{r.id}:0")])
-    if r.info.get("is_youtube"):
+    song = r.info.get("is_track")  # песне не нужны вырезание рекламы и перевод
+    if r.info.get("is_youtube") and not song:
         on = sponsor.enabled(r.user_id)
         rows.append([InlineKeyboardButton(text=("✅ " if on else "▫️ ") + "Вырезать рекламу", callback_data=f"ad:{r.id}")])
-    if r.info.get("can_translate"):
-        kinds = {"usual": "🗣 Обычные голоса", "live": "🗣 Живые голоса"} if r.info.get("can_live") else {"usual": "Перевести на русский"}
+    if r.info.get("can_translate") and not song:
+        kinds = {"usual": "🗣 Перевод", "live": "🗣 Перевод живым голосом"} if r.info.get("can_live") else {"usual": "🗣 Перевести на русский"}
         rows.append([InlineKeyboardButton(text=("✅ " if r.translated == k else "▫️ ") + name,
                                           callback_data=f"tr:{r.id}:{k}") for k, name in kinds.items()])
     if WEBAPP_URL:
@@ -804,20 +811,15 @@ async def edit_card(msg: Message, text: str, kb: InlineKeyboardMarkup):
 # ---------------------------------------------------------------- handlers
 
 HELP = (
-    "Пришлите ссылку на видео — YouTube, VK, RuTube, TikTok, Instagram, X и ещё ~1800 сайтов.\n\n"
-    "• <b>Целиком</b> — видео в выбранном качестве или MP3.\n"
-    "• <b>Отрезок</b> — пришлите время: <code>1:20-2:45</code>, <code>1:02:03-1:05:00</code>, "
-    "<code>90-150</code> или <code>5:00-</code> (до конца). "
-    "Несколько через запятую склею в один файл.\n"
-    "• <b>Главы</b> — для YouTube-видео с таймкодами можно скачать отдельные главы.\n"
-    "• <b>Вырезать рекламу</b> — для YouTube: убирает вшитую в ролик рекламу по разметке SponsorBlock. "
-    "Выбор запоминается для всех следующих загрузок.\n"
-    "• <b>Перевести на русский</b> — закадровая озвучка от Яндекса, для роликов до 4 часов. "
-    "Включается отдельно для каждого видео."
-    + (" Для английских роликов можно выбрать живые голоса." if translate.TOKEN else "") + "\n\n"
-    "Можно сразу: <code>https://youtu.be/… 1:20-2:45</code>\n\n"
-    f"• <b>Несколько ссылок</b> — до {MAX_LINKS} в одном сообщении: скачаю все разом "
-    "или по одной. Время после ссылки — отрезок только этого видео."
+    "Пришлите ссылку на видео: YouTube, VK, RuTube, TikTok, Instagram, X или почти любой другой сайт.\n\n"
+    "✂️ <b>Только кусок.</b> Добавьте время после ссылки: <code>https://youtu.be/… 1:20-2:45</code>. "
+    "Несколько кусков через запятую склею в один файл. <code>5:00-</code> значит «до конца».\n\n"
+    "🎵 <b>Только звук.</b> Нажмите «Аудио», пришлю MP3. По ссылке из YouTube Music постараюсь найти трек с обложкой.\n\n"
+    "📑 <b>Главы.</b> Если они есть в ролике на YouTube, можно скачать только нужные.\n\n"
+    "🚫 <b>Без рекламы.</b> Вырежу рекламу внутри ролика на YouTube, если её отметили зрители (данные SponsorBlock).\n\n"
+    "🗣 <b>Перевод.</b> Добавлю русскую озвучку от Яндекса, для роликов до 4 часов.\n\n"
+    f"🔗 <b>Сразу несколько.</b> До {MAX_LINKS} ссылок в одном сообщении.\n\n"
+    "Отменить всё: /cancel"
 )
 
 
@@ -828,7 +830,7 @@ async def cmd_start(m: Message):
     kb = None
     if WEBAPP_URL:
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📱 Открыть Mini App", web_app=WebAppInfo(url=WEBAPP_URL))]])
-    await m.answer("👋 Я скачиваю видео по ссылке — целиком, нужным отрезком или по главам.\n\n" + HELP, reply_markup=kb)
+    await m.answer("👋 Скачиваю видео по ссылке: целиком или только нужный кусок.\n\n" + HELP, reply_markup=kb)
 
 
 @router.message(Command("help"))
@@ -848,7 +850,7 @@ async def cmd_cancel(m: Message):
         WAITING.pop(wid)
         n += 1
     save_waiting()
-    await m.answer(f"Отменено задач: {n}" if n else "Нечего отменять.")
+    await m.answer(f"Отменил: {plural(n, 'загрузку', 'загрузки', 'загрузок')}" if n else "Сейчас ничего не скачивается.")
 
 
 @router.message(F.text)
@@ -865,11 +867,11 @@ async def on_text(m: Message, attempt: int = 0):
         rid = AWAIT_RANGE.get(uid)
         if rid and rid in REQS:
             return await handle_range(m, REQS[rid], m.text)
-        return await m.answer("Пришлите ссылку на видео. /help — подсказка.")
+        return await m.answer("Пришлите ссылку на видео. Что я умею: /help")
 
     AWAIT_RANGE.pop(uid, None)
     rest = m.text.replace(url, " ").strip()
-    wait = await m.answer("🔍 Получаю информацию о видео…", disable_notification=attempt > 0)
+    wait = await m.answer("🔍 Ищу видео…", disable_notification=attempt > 0)
     try:
         # время в сообщении или в ссылке относится к клипу, тогда его и берём
         timed = parse_ranges(rest) or youtube_start(url)
@@ -891,7 +893,7 @@ async def on_text(m: Message, attempt: int = 0):
     await wait.delete()
     text = card_text(r)
     if yt_t:
-        text += f"\n<i>В ссылке есть метка времени {fmt_time(yt_t)} — например</i> <code>{fmt_time(yt_t)}-{fmt_time(yt_t + 60)}</code>"
+        text += f"\n<i>В ссылке указано время {fmt_time(yt_t)}. Чтобы вырезать с него, пришлите</i> <code>{fmt_time(yt_t)}-{fmt_time(yt_t + 60)}</code>"
     AWAIT_RANGE[uid] = r.id
     if info.get("thumbnail") and len(text) <= 1024:
         try:
@@ -966,10 +968,10 @@ def batch_text(b: dict) -> str:
         t += line + "\n"
     rest = [it for it in items if it.get("rid") and not it.get("note")]
     if rest:
-        t += ("\n<b>Все видео / Все аудио</b> — скачать оставшиеся целиком (качество — авто).\n"
-              "<b>⚙️ N</b> — карточка видео: качество, отрезок, главы.")
+        t += ("\n<b>Все видео</b> и <b>Все аудио</b> скачают оставшиеся целиком.\n"
+              "<b>⚙️</b> с номером: выбрать качество, кусок или главы.")
     elif any(it.get("rid") for it in items):
-        t += "\n<b>⚙️ N</b> — открыть карточку видео."
+        t += "\n<b>⚙️</b> с номером: открыть видео."
     return t
 
 
@@ -993,12 +995,12 @@ def batch_kb(bid: str, b: dict) -> InlineKeyboardMarkup:
 
 async def handle_many(m: Message, links: list, total: int, attempt: int = 0):
     uid = m.from_user.id
-    wait = await m.answer(f"🔍 Ссылок: {len(links)}, получаю информацию…", disable_notification=attempt > 0)
+    wait = await m.answer(f"🔍 Ищу видео… 1/{len(links)}", disable_notification=attempt > 0)
     items = []
     blocked, block = [], None  # YouTube не пустил: эти ссылки повторим вместе
     for k, (url, tail) in enumerate(links, 1):
         if k > 1:
-            await safe_edit(wait, f"🔍 Получаю информацию… {k}/{len(links)}")
+            await safe_edit(wait, f"🔍 Ищу видео… {k}/{len(links)}")
         try:
             info = await asyncio.to_thread(dl.get_info if tail and parse_ranges(tail) else dl.get_info_track, url)
         except Exception as e:  # noqa: BLE001
@@ -1042,7 +1044,7 @@ async def handle_many(m: Message, links: list, total: int, attempt: int = 0):
 async def get_batch(c: CallbackQuery, bid: str) -> dict | None:
     b = BATCHES.get(bid)
     if not b or b["uid"] != c.from_user.id:
-        await c.answer("Список устарел — пришлите ссылки ещё раз.", show_alert=True)
+        await c.answer("Список устарел. Пришлите ссылки ещё раз.", show_alert=True)
         return None
     return b
 
@@ -1080,7 +1082,7 @@ async def cb_batch_card(c: CallbackQuery):
     it = b["items"][int(n)]
     r = REQS.get(it.get("rid") or "")
     if not r:
-        return await c.answer("Карточка устарела — пришлите ссылку ещё раз.", show_alert=True)
+        return await c.answer("Кнопки устарели. Пришлите ссылку ещё раз.", show_alert=True)
     await c.answer()
     AWAIT_RANGE[r.user_id] = r.id
     text = card_text(r)
@@ -1095,7 +1097,7 @@ async def cb_batch_card(c: CallbackQuery):
 async def get_req(c: CallbackQuery, rid: str) -> Req | None:
     r = REQS.get(rid)
     if not r or r.user_id != c.from_user.id:
-        await c.answer("Карточка устарела — пришлите ссылку ещё раз.", show_alert=True)
+        await c.answer("Кнопки устарели. Пришлите ссылку ещё раз.", show_alert=True)
         return None
     return r
 
@@ -1117,7 +1119,7 @@ async def cb_cancel(c: CallbackQuery):
         await c.answer("Отменено")
         await safe_edit(c.message, "❌ Отменено")
     else:
-        await c.answer("Задача уже завершена.")
+        await c.answer("Это видео уже скачано или отменено.")
 
 
 @router.callback_query(F.data.startswith("m:"))
@@ -1171,7 +1173,7 @@ async def cb_full(c: CallbackQuery):
         return await c.answer(err, show_alert=True)
     if est and est > LIMIT:
         how = "ссылкой или частями" if PUBLIC_URL else "частями"
-        await c.answer(f"В очереди. Файл ~{fmt_size(est)} — больше {LIMIT_MB} МБ, пришлю {how}.", show_alert=True)
+        await c.answer(f"В очереди. Файл ~{fmt_size(est)} это больше лимита Telegram, пришлю {how}.", show_alert=True)
     else:
         await c.answer("Добавлено в очередь")
 
@@ -1238,7 +1240,7 @@ async def cb_chapter_go(c: CallbackQuery):
     else:
         sections = [(chs[i]["start"], chs[i]["end"], f"{i + 1:02d}. {chs[i]['title']}") for i in sel]
     err = enqueue(r.user_id, c.message.chat.id, r.info, r.mode, r.height, sections, translated=r.translated)
-    await c.answer(err or f"В очереди: {len(sections)} файл(ов)", show_alert=bool(err))
+    await c.answer(err or f"В очереди: {plural(len(sections), 'файл', 'файла', 'файлов')}", show_alert=bool(err))
 
 
 @router.callback_query(F.data.startswith("sp:"))
@@ -1246,7 +1248,7 @@ async def cb_split(c: CallbackQuery):
     token = c.data[3:]
     meta, path = load_share(token)
     if not meta or meta.get("user_id") != c.from_user.id:
-        return await c.answer("Файл уже удалён — скачайте видео заново.", show_alert=True)
+        return await c.answer("Файл уже удалён. Скачайте видео заново.", show_alert=True)
     if token in SPLITTING:
         return await c.answer("Уже режу этот файл…")
     SPLITTING.add(token)

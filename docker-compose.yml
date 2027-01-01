@@ -10,6 +10,9 @@ services:
       WEB_PORT: 8090
       WORK_DIR: /data/work
       SHARE_DIR: /data/share
+      DENO_V8_FLAGS: "--max-old-space-size=128,--max-semi-space-size=4"  # движок YouTube: 235 МБ вместо 340
+    mem_limit: 950m  # без подкачки, чтобы наплыв не подвесил сервер
+    memswap_limit: 950m
     ports:
       - "127.0.0.1:8090:8090"  # Mini App: снаружи — только через HTTPS-прокси
     volumes:

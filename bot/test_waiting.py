@@ -28,6 +28,19 @@ async def due():
     b.save_waiting(); b.WAITING.clear(); b.load_waiting()  # как после перезапуска
     w = b.WAITING.pop(next(iter(b.WAITING))); await b.retry_one(w)
 
+def texts():
+    """Человек не видит английских ошибок и слов про прокси; формы слов верные."""
+    from utils import plural, short_error as e
+    assert [plural(n, "файл", "файла", "файлов") for n in (1, 3, 5, 11, 21, 112)] == ["1 файл", "3 файла", "5 файлов", "11 файлов", "21 файл", "112 файлов"]
+    for m in ("ERROR: [x] Unable to extract foo; please report", "HTTP Error 403: Forbidden", "Use --cookies for login", "Private video", "", "Video unavailable. This video is not available"):
+        t = e(Exception(m)); assert t and not __import__("re").search("[A-Za-z]{4,}", t), t
+    assert e(RuntimeError("Яндекс не смог")) == "Яндекс не смог" and "YouTube" in e(BLOCK)
+    clip = b.Req("i", 1, {"title": "T", "is_youtube": True, "can_translate": True, "can_live": True, "url": "u", "heights": [], "sizes": {}}, mode="audio")
+    names = lambda r: " ".join(x.text for row in b.card_kb(r).inline_keyboard for x in row)
+    assert "рекламу" in names(clip) and "Перевод" in names(clip)
+    clip.info = clip.info | {"is_track": True}; assert "рекламу" not in names(clip) and "Перевод" not in names(clip)
+
+
 def routes():
     """Видео нет в стране первого выхода: берём следующий; нет нигде — это не отказ «не бот», откладывать нечего."""
     dl, real, old = b.dl, b.dl.yt_dlp.YoutubeDL, b.dl.YT_ROUTES
@@ -44,6 +57,27 @@ def routes():
     dl.yt_dlp.YoutubeDL, dl.YT_ROUTES, dl.sponsor.segments = Y, ["http://a:1", "http://b:1", "direct"], lambda s: None
     who = lambda **k: dl._music_fields({"id": "v", "track": "T", "artists": ["A", "B", "C"], **k}, "", "Youtube")["artist"]
     assert who(album="L") == "A" and who() == "A, B, C"
+    import threading
+    busy, peak, lock, orig = [0], [0], threading.Lock(), dl._get_info
+    def slow(u, ttl):
+        with lock: busy[0] += 1; peak[0] = max(peak[0], busy[0])
+        time.sleep(.05)
+        with lock: busy[0] -= 1
+        return {}
+    dl._get_info = slow
+    ts = [threading.Thread(target=dl.get_info, args=(f"u{i}",)) for i in range(8)]; [x.start() for x in ts]; [x.join() for x in ts]
+    dl._get_info = orig; assert peak[0] == 2, peak  # сведения — не больше двух запросов разом
+    tried, fails, real_dl = [], [3], dl._download
+    def part(url, out, *a):  # файл не отдали: повтор через тот же выход, потом следующий
+        tried.append(a[-2])
+        if fails[0]: fails[0] -= 1; raise dl.yt_dlp.utils.DownloadError("ffmpeg exited with code 8")
+        return "f"
+    dl._download = part; go = lambda: dl.download("https://www.youtube.com/watch?v=3", "/tmp/none", "video", 720, None, "n", {}, threading.Event())
+    assert go() == "f" and tried == ["http://a:1", "http://a:1", "http://b:1", "http://b:1"], tried
+    fails[0], tried[:] = 99, []
+    try: go(); raise SystemExit("нет ошибки")
+    except dl.yt_dlp.utils.DownloadError: assert len(tried) == 6
+    dl._download = real_dl
     try:
         err["http://a:1"] = gone
         assert dl.get_info("https://www.youtube.com/watch?v=1")["route"] == "http://b:1" and used == ["http://a:1", "http://b:1"]
@@ -80,15 +114,18 @@ async def main():
         if fail[0]: fail[0] -= 1; raise BLOCK
         os.makedirs(tmp); p = os.path.join(tmp, "f"); open(p, "w").close(); return p
     b.dl.download = download
+    told = []; b.alerts._send = told.append
     await b.run_job(job())
+    assert len(told) == 1 and "YouTube" in told[0]
     for n, mins in ((1, 10), (2, 20), (3, 30)):
         w = next(iter(b.WAITING.values()))
         assert w["attempt"] == n and abs(w["at"] - time.time() - mins * 60) < 5, w
         await due()
-    assert "FILE" in log and "❌ Ошибка" not in str(log) and not b.WAITING and len(calls) == 4      # успех с последней попытки
+    assert len(told) == 1  # повторы того же отказа админа не дёргают
+    assert "FILE" in log and "❌" not in str(log) and not b.WAITING and len(calls) == 4      # успех с последней попытки
     fail[0] = 9; await b.run_job(job())
     for _ in range(3): await due()
-    assert not b.WAITING and "❌ Ошибка" in log[-1]                    # после трёх повторов — ошибка
+    assert not b.WAITING and "❌" in log[-1]                    # после трёх повторов — ошибка
     # часть отрезков уже ушла — повторяем только остаток
     seq = [None, BLOCK]
     def second(url, tmp, *a, **k):
@@ -100,7 +137,7 @@ async def main():
     b.WAITING.clear()
     # другая ошибка не откладывается
     def other(*a, **k): raise b.dl.yt_dlp.utils.DownloadError("Private video")
-    b.dl.download = other; await b.run_job(job()); assert not b.WAITING and "приватное" in log[-1]
+    b.dl.download = other; await b.run_job(job()); assert not b.WAITING and "закрытое" in log[-1]
     # отказ при получении сведений: та же ссылка повторяется и приходит карточка
     res = [BLOCK, None]
     def get_info(url):
@@ -148,5 +185,6 @@ async def main():
     assert not await b.put_off(BLOCK, msg(), 7, 0, "t", {})
     await b.cmd_cancel(msg("/cancel").as_(b.bot)); assert not b.WAITING and "10" in log[-1]
     print("ok")
+texts()
 routes()
 asyncio.run(main())

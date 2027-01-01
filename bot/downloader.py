@@ -281,7 +281,21 @@ def _summarize(info: dict, url: str) -> dict:
     }
 
 
+# каждый запрос сведений — это ещё и JavaScript-движок, ~240 МБ: при наплыве остальные ждут.
+# Скачивание занимает одно место, чтобы вместе с ffmpeg всё помещалось в память контейнера
+INFO_PARALLEL = threading.BoundedSemaphore(int(os.getenv("INFO_PARALLEL", "2")))
+
+
 def get_info(url: str, ttl: float = 900) -> dict:
+    with _cache_lock:
+        hit = _info_cache.get(url)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+    with INFO_PARALLEL:
+        return _get_info(url, ttl)
+
+
+def _get_info(url: str, ttl: float) -> dict:
     now = time.time()
     with _cache_lock:
         hit = _info_cache.get(url)
@@ -385,19 +399,26 @@ def download(url: str, out_dir: str, mode: str, height: int | None,
              section: tuple[float, float] | None, name: str,
              progress: dict, cancel: threading.Event, route: str | None = None, fast: bool = False) -> str:
     last_err: Exception | None = None
-    for r in _expand(routes_for(url, route)):
+    queue, repeated = _expand(routes_for(url, route)), set()
+    while queue:
+        r = queue.pop(0)
         try:
             r = _real(r)
         except _SkipRoute:
             continue
         try:
-            return _download(url, out_dir, mode, height, section, name, progress, cancel, r, fast)
+            with INFO_PARALLEL:
+                return _download(url, out_dir, mode, height, section, name, progress, cancel, r, fast)
         except yt_dlp.utils.DownloadError as e:
             if cancel.is_set():
                 raise Cancelled() from e
             last_err = last_err if is_unavailable(last_err) else e  # «недоступно» важнее проверки на бота: ждать нечего
-            if not should_try_next(e, r) and "403" not in str(e):
+            refused = is_youtube(url) and "ffmpeg exited with code 8" in str(e)  # YouTube не отдал файл по этой ссылке
+            if not refused and not should_try_next(e, r) and "403" not in str(e):
                 raise
+            if refused and r not in repeated:  # свежая ссылка через тот же выход обычно проходит
+                repeated.add(r)
+                queue.insert(0, r)
             log.info("download %s: route %s failed (%s), next", url, r, str(e)[:80])
             for p in glob.glob(os.path.join(glob.escape(out_dir), "*")):
                 try:

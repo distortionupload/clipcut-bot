@@ -130,21 +130,31 @@ def safe_name(name: str, limit: int = 100) -> str:
     return (name[:limit].rstrip(" .") or "video")
 
 
+def plural(n: int, one: str, few: str, many: str) -> str:
+    """5 → «5 файлов»"""
+    k = many if 11 <= n % 100 <= 14 else one if n % 10 == 1 else few if 2 <= n % 10 <= 4 else many
+    return f"{n} {k}"
+
+
 def short_error(e: BaseException) -> str:
     msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).strip()
     low = msg.lower()
     if "sign in to confirm" in low or "not a bot" in low:
-        return ("YouTube требует подтверждения, что это не бот. "
-                "Бот уже сменил адрес и попробовал ещё раз, но YouTube пока не пускает. Попробуйте через несколько минут.")
+        return "YouTube сейчас не пускает бота. Попробуйте ещё раз через час."
     if "private video" in low:
-        return "Видео приватное."
+        return "Это закрытое видео, скачать его нельзя."
+    if "this video is not available" in low or "video unavailable" in low or "has been removed" in low:
+        return "Видео удалено или недоступно."
+    if any(x in low for x in ("log in", "login", "cookies", "sign in", "registered users")):
+        return "Это видео открывается только после входа в аккаунт, боту оно недоступно."
     if "unsupported url" in low:
         return "Этот сайт не поддерживается."
     if "requested format is not available" in low:
         return "Нужный формат недоступен — попробуйте другое качество."
     if "http error 403" in low:
-        return "Сайт отказал в доступе (403). Возможно, нужен cookies или прокси."
+        return "Сайт не отдал видео. Попробуйте ещё раз чуть позже."
     if "is not a valid url" in low:
         return "Это не похоже на ссылку на видео."
     msg = msg.replace("ERROR: ", "")
-    return msg[:350] or e.__class__.__name__
+    # свои ошибки написаны по-русски, чужие английские остаются в журнале
+    return msg[:350] if re.search("[а-яё]", msg, re.I) else "Не получилось скачать. Попробуйте ещё раз или пришлите другую ссылку."

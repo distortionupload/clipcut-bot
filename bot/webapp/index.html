@@ -204,6 +204,7 @@ function parseT(v) {
 }
 function mb(b) { if (!b) return '?'; const m = b / 1048576; return m >= 1024 ? (m / 1024).toFixed(1) + ' ГБ' : (m >= 10 ? m.toFixed(0) : m.toFixed(1)) + ' МБ'; }
 function toast(t, ms = 2600) { const el = $('toast'); el.textContent = t; el.classList.remove('hidden'); clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.add('hidden'), ms); }
+const nFiles = n => n + ' ' + ({ one: 'файл', few: 'файла' }[new Intl.PluralRules('ru').select(n)] || 'файлов');
 function showErr(t) { const e = $('err'); e.textContent = t || ''; e.classList.toggle('hidden', !t); }
 function haptic(t = 'light') { try { tg?.HapticFeedback?.impactOccurred(t); } catch (e) {} }
 
@@ -254,9 +255,9 @@ function renderAds() {
   const i = S.info, a = i.ads;
   $('adsCard').classList.toggle('hidden', !i.is_youtube);
   $('noAds').checked = S.noAds;
-  $('adsInfo').textContent = !a ? 'По разметке SponsorBlock, если она есть для ролика.'
-    : !a.length ? 'В этом ролике реклама не отмечена в SponsorBlock.'
-    : `Отмечено в SponsorBlock: ${a.map(([s, e]) => `${fmt(s)}–${fmt(e)}`).join(', ')}`;
+  $('adsInfo').textContent = !a ? 'Вырежу, если зрители её отметили.'
+    : !a.length ? 'Рекламу в этом ролике никто не отметил.'
+    : `Отмечена здесь: ${a.map(([s, e]) => `${fmt(s)}–${fmt(e)}`).join(', ')}`;
 }
 function renderVoice() {
   for (const id of ['voiceSeg', 'voiceHint']) $(id).classList.toggle('hidden', !S.info.can_live || !$('translate').checked);
@@ -273,7 +274,7 @@ function renderSummary() {
   const tooBig = estMax && estMax > S.max;
   const over = !tooBig && estMax && estMax > S.limit;
   const what = S.mode === 'audio' ? 'MP3' : (S.height ? S.height + 'p' : 'видео');
-  let html = `Будет: <b>${files}</b> файл(ов) · <b>${fmt(secs)}</b> · ${what}` + (est ? ` · ~<b>${mb(est)}</b>` : '');
+  let html = `Будет: <b>${nFiles(files)}</b> · <b>${fmt(secs)}</b> · ${what}` + (est ? ` · ~<b>${mb(est)}</b>` : '');
   if (tooBig) html += `<div class="warn" style="margin-top:6px">⚠️ Слишком большой файл (максимум ${mb(S.max)}) — выберите качество ниже, аудио или отрезок короче.</div>`;
   else if (over) html += `<div style="margin-top:6px">📦 Больше ${S.limitMb} МБ — Telegram не даст боту отправить файл целиком, поэтому придёт ${S.links ? 'ссылка на скачивание и кнопка «прислать частями»' : 'частями'}.</div>`;
   html += `<div class="meta" style="margin-top:6px">Файл придёт в чат с ботом.</div>`;
@@ -414,7 +415,7 @@ async function submit() {
     if (S.kind === 'chapters') { body.chapters = [...S.sel].sort((a, b) => a - b); body.merge = $('merge').checked; }
     const r = await api('/api/download', body);
     try { tg?.HapticFeedback?.notificationOccurred('success'); } catch (e) {}
-    toast(`✅ В очереди: ${r.files} файл(ов). Файлы придут в чат с ботом.`, 3500);
+    toast(`✅ В очереди: ${nFiles(r.files)}. Файлы придут в чат с ботом.`, 3500);
   } catch (e) {
     try { tg?.HapticFeedback?.notificationOccurred('error'); } catch (x) {}
     if (inTg) tg.showAlert(e.message); else toast(e.message);
